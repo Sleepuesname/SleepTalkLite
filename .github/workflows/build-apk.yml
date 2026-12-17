@@ -24,9 +24,25 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
 
-      - name: Fix Kotlin Long to Int
+      - name: Fix Kotlin Compile Errors
         run: |
-          sed -i 's|val maxPreRollFrames = preRollSec \* 1000 / frameMs|val maxPreRollFrames = (preRollSec * 1000L / frameMs).toInt()|' app/src/main/java/com/local/sleeptalk/RecorderService.kt
+          python3 - << 'PY'
+          import re
+          p = 'app/src/main/java/com/local/sleeptalk/MainActivity.kt'
+          s = open(p, encoding='utf-8').read()
+          s = re.sub(
+              r'v\.background\?\.mutate\(\)\?\.alpha\s*=\s*alpha',
+              'val bg = v.background?.mutate(); if (bg != null) { bg.alpha = alpha; v.background = bg }',
+              s
+          )
+          s = re.sub(
+              r'navBar\.background\?\.mutate\(\)\?\.alpha\s*=\s*alpha',
+              'val navBg = navBar.background?.mutate(); if (navBg != null) { navBg.alpha = alpha; navBar.background = navBg }',
+              s
+          )
+          open(p, 'w', encoding='utf-8').write(s)
+          print('Patched glass opacity lines')
+          PY
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
