@@ -9,7 +9,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="睡眠录音 Lite"
+        android:label="SleepTalkLite"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
         <activity
@@ -26,4 +26,4 @@
             android:exported="false"
             android:foregroundServiceType="microphone" />
     </application>
-</manifest
+</manifest>
