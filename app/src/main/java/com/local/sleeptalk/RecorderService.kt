@@ -22,6 +22,7 @@ import android.provider.MediaStore
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -36,13 +37,13 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
     private var wakeLock: PowerManager.WakeLock? = null
     private var worker: Thread? = null
 
-    @Volatile private var cfgSensitivity = 60
-    @Volatile private var cfgHoldoffMin = 0
-    @Volatile private var cfgSilenceSec = 4
-    @Volatile private var cfgMinClipMs = 800L
-    @Volatile private var cfgMaxClipSec = 30
-    @Volatile private var cfgAutoStopHours = 0
-    @Volatile private var cfgFilter = true
+    @Volatile private var sens = 60
+    @Volatile private var holdoffMin = 0
+    @Volatile private var silenceSec = 4
+    @Volatile private var minClipMs = 800L
+    @Volatile private var maxClipSec = 30
+    @Volatile private var autoStopHours = 0
+    @Volatile private var doFilter = true
 
     private val prefs by lazy { getSharedPreferences("settings", Context.MODE_PRIVATE) }
 
@@ -50,23 +51,23 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
-        loadConfig()
+        createChannel()
+        loadPrefs()
         prefs.registerOnSharedPreferenceChangeListener(this)
     }
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
-        loadConfig()
+        loadPrefs()
     }
 
-    private fun loadConfig() {
-        cfgSensitivity = prefs.getInt("sens", 60)
-        cfgHoldoffMin = prefs.getInt("holdoff", 0)
-        cfgSilenceSec = prefs.getInt("silence", 4)
-        cfgMinClipMs = prefs.getInt("min_clip_ms", 800).toLong()
-        cfgMaxClipSec = prefs.getInt("max_clip_sec", 30)
-        cfgAutoStopHours = prefs.getInt("auto_stop_hours", 0)
-        cfgFilter = prefs.getBoolean("filter", true)
+    private fun loadPrefs() {
+        sens = prefs.getInt("sens", 60)
+        holdoffMin = prefs.getInt("holdoff", 0)
+        silenceSec = prefs.getInt("silence", 4)
+        minClipMs = prefs.getInt("min_clip_ms", 800).toLong()
+        maxClipSec = prefs.getInt("max_clip_sec", 30)
+        autoStopHours = prefs.getInt("auto_stop_hours", 0)
+        doFilter = prefs.getBoolean("filter", true)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -75,19 +76,22 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
             return START_NOT_STICKY
         }
 
-        startForegroundCompat(buildNotification("正在监听梦话..."))
+        startForegroundCompat(buildNotif("正在监听梦话..."))
 
         if (!running) {
-            loadConfig()
+            loadPrefs()
             running = true
             isRunning = true
             recordCount = 0
             listeningStartMs = SystemClock.elapsedRealtime()
-            acquireWakeLock()
-            worker = Thread { recordLoop() }.apply {
-                name = "SleepTalkAudioThread"
-                start()
+
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SleepTalkLite::Audio").apply {
+                setReferenceCounted(false)
+                acquire()
             }
+
+            worker = Thread { recordLoop() }.also { it.start() }
         }
         return START_STICKY
     }
@@ -95,48 +99,26 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
     override fun onDestroy() {
         running = false
         isRunning = false
-        try {
-            prefs.unregisterOnSharedPreferenceChangeListener(this)
-        } catch (_: Throwable) {
-        }
-        try {
-            audioRecord?.stop()
-        } catch (_: Throwable) {
-        }
-        audioRecord?.release()
+        try { prefs.unregisterOnSharedPreferenceChangeListener(this) } catch (_: Throwable) {}
+        try { audioRecord?.stop() } catch (_: Throwable) {}
+        try { audioRecord?.release() } catch (_: Throwable) {}
         audioRecord = null
-        worker?.join(1000)
-        releaseWakeLock()
-        super.onDestroy()
-    }
-
-    private fun acquireWakeLock() {
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SleepTalkLite::Audio").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-    }
-
-    private fun releaseWakeLock() {
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Throwable) {
-        }
+        try { worker?.join(1000) } catch (_: Throwable) {}
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Throwable) {}
         wakeLock = null
+        super.onDestroy()
     }
 
     private fun recordLoop() {
         val sampleRate = 16000
-        val frameSamples = 1024
-        val frameMs = frameSamples * 1000L / sampleRate
+        val frame = 1024
+        val frameMs = frame * 1000L / sampleRate
 
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        val bufSize = max(minBuf, frameSamples * 2 * 8)
 
         val recorder = try {
             AudioRecord(
@@ -144,7 +126,7 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                bufSize
+                max(minBuf, frame * 16)
             )
         } catch (_: Throwable) {
             stopSelf()
@@ -160,64 +142,61 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
         audioRecord = recorder
         recorder.startRecording()
 
-        val shortBuf = ShortArray(frameSamples)
-        val preRollSec = 3
-        val maxPreRollFrames = (preRollSec * 1000L / frameMs).toInt()
+        val shortBuf = ShortArray(frame)
         val preRoll = ArrayDeque<ByteArray>()
+        val maxPreRoll = (3000L / frameMs).toInt()
+        val startTime = SystemClock.elapsedRealtime()
 
-        val listeningStart = SystemClock.elapsedRealtime()
-
-        var clipOut: FileOutputStream? = null
-        var clipTmpFile: File? = null
-        var clipStartMs = 0L
-        var lastLoudMs = 0L
+        var out: FileOutputStream? = null
+        var tmpFile: File? = null
+        var clipStart = 0L
+        var lastLoud = 0L
         var clipBytes = 0L
-        var clipPeakRms = 0
-        var consecutiveLoud = 0
+        var peakRms = 0
+        var loudCount = 0
 
         fun finishClip() {
-            val out = clipOut ?: return
-            clipOut = null
+            val o = out ?: return
+            out = null
             try {
-                out.flush()
-                out.close()
-            } catch (_: Throwable) {
-            }
+                o.flush()
+                o.close()
+            } catch (_: Throwable) {}
 
-            val tmp = clipTmpFile
-            clipTmpFile = null
-            if (tmp == null || !tmp.exists()) return
-
-            val durationMs = clipBytes * 1000L / (sampleRate * 2L)
-            val thresholdNow = MainActivity.sensitivityToThreshold(cfgSensitivity)
-
-            val keep = if (cfgFilter) {
-                clipPeakRms >= thresholdNow && durationMs >= cfgMinClipMs
-            } else {
-                durationMs >= 300L
-            }
-
-            if (keep) {
-                val saved = saveWavToMediaStore(tmp, sampleRate, clipBytes)
-                if (saved) {
-                    recordCount++
-                    updateNotification("监听中 | 已保存 $recordCount 段")
+            val f = tmpFile
+            tmpFile = null
+            if (f != null && f.exists()) {
+                val durationMs = clipBytes * 1000L / (sampleRate * 2L)
+                val threshold = MainActivity.sensitivityToThreshold(sens)
+                val keep = if (doFilter) {
+                    peakRms >= threshold && durationMs >= minClipMs
+                } else {
+                    durationMs >= 300L
                 }
+
+                if (keep) {
+                    try {
+                        patchHeader(f, sampleRate, clipBytes.toInt())
+                        if (saveWav(f)) {
+                            recordCount++
+                            updateNotif("监听中 | 已保存 $recordCount 段")
+                        }
+                    } catch (_: Throwable) {}
+                }
+                f.delete()
             }
-            tmp.delete()
             clipBytes = 0
-            clipPeakRms = 0
-            consecutiveLoud = 0
+            peakRms = 0
+            loudCount = 0
         }
 
         try {
             while (running) {
-                val n = recorder.read(shortBuf, 0, frameSamples)
+                val n = recorder.read(shortBuf, 0, frame)
                 if (n <= 0) continue
 
                 val now = SystemClock.elapsedRealtime()
-
-                if (cfgAutoStopHours > 0 && now - listeningStart >= cfgAutoStopHours * 3600_000L) {
+                if (autoStopHours > 0 && now - startTime >= autoStopHours * 3600_000L) {
                     finishClip()
                     stopSelf()
                     break
@@ -232,88 +211,83 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
                     bytes[j++] = (s and 0xFF).toByte()
                     bytes[j++] = ((s shr 8) and 0xFF).toByte()
                 }
+
                 val rms = sqrt(sumSq / n).toInt()
                 currentRms = rms
 
-                val thresholdNow = MainActivity.sensitivityToThreshold(cfgSensitivity)
-                val above = rms >= thresholdNow
-
+                val threshold = MainActivity.sensitivityToThreshold(sens)
+                val above = rms >= threshold
                 if (above) {
-                    consecutiveLoud++
-                    lastLoudMs = now
+                    loudCount++
+                    lastLoud = now
                 } else {
-                    consecutiveLoud = 0
+                    loudCount = 0
                 }
 
-                if (now < listeningStart + cfgHoldoffMin * 60_000L) {
-                    pushPreRoll(preRoll, bytes, maxPreRollFrames)
+                if (now < startTime + holdoffMin * 60_000L) {
+                    preRoll.addLast(bytes)
+                    while (preRoll.size > maxPreRoll) preRoll.removeFirst()
                     continue
                 }
 
-                val needLoud = if (cfgFilter) 2 else 1
+                val needLoud = if (doFilter) 2 else 1
 
-                if (clipOut == null) {
-                    if (above && consecutiveLoud >= needLoud) {
-                        val tmp = File(cacheDir, "clip_tmp.pcm")
-                        val out = FileOutputStream(tmp)
-                        clipTmpFile = tmp
-                        clipOut = out
-                        clipStartMs = now
-                        lastLoudMs = now
+                if (out == null) {
+                    if (above && loudCount >= needLoud) {
+                        val tf = File(cacheDir, "clip_tmp.wav")
+                        val o = FileOutputStream(tf)
+                        o.write(ByteArray(44))
+
+                        tmpFile = tf
+                        out = o
+                        clipStart = now
+                        lastLoud = now
                         clipBytes = 0
-                        clipPeakRms = rms
+                        peakRms = rms
 
-                        for (frame in preRoll) {
-                            out.write(frame)
-                            clipBytes += frame.size
+                        for (fr in preRoll) {
+                            o.write(fr)
+                            clipBytes += fr.size
                         }
-                        out.write(bytes)
+                        o.write(bytes)
                         clipBytes += bytes.size
                     }
                 } else {
-                    val out = clipOut!!
-                    out.write(bytes)
+                    val o = out!!
+                    o.write(bytes)
                     clipBytes += bytes.size
-                    if (rms > clipPeakRms) clipPeakRms = rms
+                    if (rms > peakRms) peakRms = rms
 
-                    val silentFor = now - lastLoudMs
-                    val totalFor = now - clipStartMs
-                    val silenceMs = cfgSilenceSec * 1000L
-                    val maxClipMs = cfgMaxClipSec * 1000L
-
-                    if (silentFor >= silenceMs || totalFor >= maxClipMs) {
+                    if (now - lastLoud >= silenceSec * 1000L || now - clipStart >= maxClipSec * 1000L) {
                         finishClip()
                     }
                 }
 
-                pushPreRoll(preRoll, bytes, maxPreRollFrames)
+                preRoll.addLast(bytes)
+                while (preRoll.size > maxPreRoll) preRoll.removeFirst()
             }
         } catch (_: Throwable) {
         } finally {
             finishClip()
-            try {
-                recorder.stop()
-            } catch (_: Throwable) {
-            }
+            try { recorder.stop() } catch (_: Throwable) {}
             recorder.release()
             audioRecord = null
         }
     }
 
-    private fun pushPreRoll(q: ArrayDeque<ByteArray>, bytes: ByteArray, maxFrames: Int) {
-        q.addLast(bytes)
-        while (q.size > maxFrames) {
-            q.removeFirst()
+    private fun patchHeader(file: File, sampleRate: Int, dataLen: Int) {
+        RandomAccessFile(file, "rw").use { raf ->
+            raf.seek(0)
+            raf.write(buildWavHeader(sampleRate, dataLen.toLong()))
         }
     }
 
-    private fun saveWavToMediaStore(tmpPcm: File, sampleRate: Int, dataLen: Long): Boolean {
-        val timeStr = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "sleep_$timeStr.wav"
+    private fun saveWav(tmp: File): Boolean {
+        val name = "sleep_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".wav"
 
         return try {
             val values = ContentValues().apply {
-                put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Audio.Media.DISPLAY_NAME, name)
                 put(MediaStore.Audio.Media.MIME_TYPE, "audio/x-wav")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/SleepTalk")
@@ -324,15 +298,7 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
             val uri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
                 contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(buildWavHeader(sampleRate, dataLen))
-                    FileInputStream(tmpPcm).use { input ->
-                        val buffer = ByteArray(8192)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            out.write(buffer, 0, read)
-                        }
-                    }
+                    FileInputStream(tmp).use { input -> input.copyTo(out) }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     values.clear()
@@ -341,28 +307,20 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
                 }
                 true
             } else {
-                fallbackSave(tmpPcm, fileName, sampleRate, dataLen)
+                fallbackSave(tmp, name)
             }
         } catch (_: Throwable) {
-            fallbackSave(tmpPcm, fileName, sampleRate, dataLen)
+            fallbackSave(tmp, name)
         }
     }
 
-    private fun fallbackSave(tmpPcm: File, fileName: String, sampleRate: Int, dataLen: Long): Boolean {
+    private fun fallbackSave(tmp: File, name: String): Boolean {
         return try {
             val dir = getExternalFilesDir("Recordings") ?: filesDir
             if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, fileName)
-            FileOutputStream(outFile).use { out ->
-                out.write(buildWavHeader(sampleRate, dataLen))
-                FileInputStream(tmpPcm).use { input ->
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        out.write(buffer, 0, read)
-                    }
-                }
+            val dest = File(dir, name)
+            FileInputStream(tmp).use { input ->
+                FileOutputStream(dest).use { out -> input.copyTo(out) }
             }
             true
         } catch (_: Throwable) {
@@ -378,15 +336,18 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
         val chunkSize = 36 + dataLen
 
         val header = ByteArray(44)
+
         fun putStr(offset: Int, s: String) {
             for (i in s.indices) header[offset + i] = s[i].code.toByte()
         }
+
         fun putIntLE(offset: Int, v: Int) {
             header[offset] = (v and 0xFF).toByte()
             header[offset + 1] = ((v shr 8) and 0xFF).toByte()
             header[offset + 2] = ((v shr 16) and 0xFF).toByte()
             header[offset + 3] = ((v shr 24) and 0xFF).toByte()
         }
+
         fun putShortLE(offset: Int, v: Int) {
             header[offset] = (v and 0xFF).toByte()
             header[offset + 1] = ((v shr 8) and 0xFF).toByte()
@@ -408,7 +369,7 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
         return header
     }
 
-    private fun createNotificationChannel() {
+    private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -420,7 +381,7 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
         }
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun buildNotif(text: String): Notification {
         val stopIntent = Intent(this, RecorderService::class.java).apply {
             action = ACTION_STOP
         }
@@ -461,9 +422,9 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
         }
     }
 
-    private fun updateNotification(text: String) {
+    private fun updateNotif(text: String) {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(text))
+        nm.notify(NOTIF_ID, buildNotif(text))
     }
 
     companion object {
