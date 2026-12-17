@@ -144,6 +144,7 @@ class MainActivity : Activity() {
     private var lastSensShown = -1
     private var lastSilShown = -1
     private var lastSummaryKey = -1
+    private var lastVolumeWord = ""
     private var bgLoadSerial = 0
 
     private val glassCards = mutableListOf<View>()
@@ -222,48 +223,54 @@ class MainActivity : Activity() {
                 if (nowTick - lastDetailTick > 400L) {
                     lastDetailTick = nowTick
                     val elapsed = (nowTick - RecorderService.listeningStartMs).coerceAtLeast(0L)
-                    statusDetail.text = "已监听 ${fmtTime(elapsed)} · 本次保存 $count 段"
+                    statusDetail.text = "已听了 ${fmtTime(elapsed)} · 录到 $count 段梦话"
                 }
             } else if (!hasDetailIdle) {
                 hasDetailIdle = true
-                statusDetail.text = "点「开始监听」后可直接熄屏"
+                statusDetail.text = "点下面的「开始监听」，然后熄屏睡觉就行"
             }
 
             val ratio = (rms.toFloat() / threshold.toFloat()).coerceIn(0f, 1f)
             liveWave.push(ratio)
-            if (rms != lastRms || threshold != lastThreshold) {
-                lastRms = rms
-                lastThreshold = threshold
-                volumeText.text = "实时音量 RMS $rms   ·   触发阈值 $threshold"
+            val volWord = volumeWord(ratio)
+            if (volWord != lastVolumeWord) {
+                lastVolumeWord = volWord
+                volumeText.text = "此刻的声音：$volWord"
             }
 
             if (count != lastKnownCount) {
                 lastKnownCount = count
-                statCountText.text = "本次\n$count 段"
+                statCountText.text = "已录\n$count 段"
                 if (count > 0) refreshRecordings()
             }
 
             val sensNow = sensitivitySlider.intValue()
             if (sensNow != lastSensShown) {
                 lastSensShown = sensNow
-                statSensText.text = "灵敏度\n$sensNow"
+                statSensText.text = "灵敏度\n${sensShort(sensNow)}"
             }
 
             val silNow = prefs.getInt("silence", 4)
             if (silNow != lastSilShown) {
                 lastSilShown = silNow
-                statSilenceText.text = "静音截止\n${silNow}秒"
+                statSilenceText.text = "说完停\n${silNow}秒"
             }
 
             val holdMin = prefs.getInt("holdoff", 0)
             val maxSec = prefs.getInt("max_clip_sec", 30)
             val autoH = prefs.getInt("auto_stop_hours", 0)
             val filterOn = prefs.getBoolean("filter", true)
-            val key = holdMin * 100000 + maxSec * 1000 + autoH * 10 + (if (filterOn) 1 else 0)
+            val key = ((holdMin * 100 + silNow) * 1000 + maxSec) * 100 + autoH * 2 + (if (filterOn) 1 else 0)
             if (key != lastSummaryKey) {
                 lastSummaryKey = key
-                homeSummaryText.text = "启动延迟 $holdMin 分钟   ·   单段最长 $maxSec 秒\n" +
-                    "自动停止 ${if (autoH == 0) "关闭" else "${autoH} 小时"}   ·   杂音过滤 ${if (filterOn) "开启" else "关闭"}"
+                val waitText = if (holdMin == 0) "现在立刻开始听" else "${holdMin} 分钟后才开始听"
+                val stopText = if (autoH == 0) "不会自己停" else "听满 ${autoH} 小时自动停"
+                val filterText = if (filterOn) "太短或太小声的杂音会自动丢掉" else "不过滤，什么都留着"
+                homeSummaryText.text =
+                    "• 听到说话声，自动开始录\n" +
+                        "• 安静 ${silNow} 秒就结束这段，一段最长 ${maxSec} 秒\n" +
+                        "• $waitText，$stopText\n" +
+                        "• $filterText"
             }
 
             handler.postDelayed(this, 120)
@@ -287,6 +294,26 @@ class MainActivity : Activity() {
             }
             handler.postDelayed(this, 50)
         }
+    }
+
+    // ===== 通俗文案辅助 =====
+    private fun sensShort(sens: Int): String = when {
+        sens >= 72 -> "很灵敏"
+        sens >= 45 -> "适中"
+        else -> "保守"
+    }
+
+    private fun sensWord(sens: Int): String = when {
+        sens >= 72 -> "很灵敏 · 小声说话也会录"
+        sens >= 45 -> "适中 · 正常说话就会录"
+        else -> "保守 · 只有比较大声音才录"
+    }
+
+    private fun volumeWord(ratio: Float): String = when {
+        ratio < 0.12f -> "很安静"
+        ratio < 0.35f -> "有点小声音"
+        ratio < 0.70f -> "声音比较大"
+        else -> "声音很大，正在录"
     }
 
     @Suppress("DEPRECATION")
@@ -341,6 +368,26 @@ class MainActivity : Activity() {
         }
         root.addView(pageHost)
 
+        // 底部渐隐遮罩：页面内容滚动到底部时柔和淡出，不会从玻璃条后面透出文字
+        val bottomScrim = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(150)
+            ).apply { gravity = Gravity.BOTTOM }
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.TRANSPARENT,
+                    Color.argb(175, 5, 11, 18),
+                    Color.argb(238, 5, 11, 18),
+                    Color.argb(246, 5, 11, 18)
+                )
+            )
+            isClickable = false
+            isFocusable = false
+        }
+        root.addView(bottomScrim)
+
         navBar = LiquidGlassNavBar(this).apply {
             accentColor = accent
             layoutParams = FrameLayout.LayoutParams(
@@ -391,14 +438,14 @@ class MainActivity : Activity() {
         val scroll = makePageScroll()
         val root = scroll.getChildAt(0) as LinearLayout
 
-        root.addView(makeHeader("监听中心", "DREAMVOICE STUDIO · $versionTag"))
+        root.addView(makeHeader("梦话监听", "睡觉时说梦话，自动帮你录下来 · $versionTag"))
 
         val hero = makeGlassCard()
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        topRow.addView(makeText("实时监听", 15, textMain).apply {
+        topRow.addView(makeText("现在有没有在听", 15, textMain).apply {
             setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
@@ -413,7 +460,7 @@ class MainActivity : Activity() {
         topRow.addView(statusPill)
         hero.addView(topRow)
 
-        statusDetail = makeText("点「开始监听」后可直接熄屏", 13, textSub)
+        statusDetail = makeText("点下面的「开始监听」，然后熄屏睡觉就行", 13, textSub)
         hero.addView(statusDetail)
 
         liveWave = LiveWaveformView(this).apply {
@@ -428,7 +475,7 @@ class MainActivity : Activity() {
         }
         hero.addView(liveWave)
 
-        volumeText = makeText("实时音量 RMS 0 · 触发阈值 0", 12, textSub)
+        volumeText = makeText("此刻的声音：—", 12, textSub)
         hero.addView(volumeText)
 
         hero.addView(space(14))
@@ -459,25 +506,26 @@ class MainActivity : Activity() {
                 bottomMargin = dp(4)
             }
         }
-        statCountText = makeStatCard(statRow, "本次\n0 段")
-        statSensText = makeStatCard(statRow, "灵敏度\n60")
-        statSilenceText = makeStatCard(statRow, "静音截止\n4秒")
+        statCountText = makeStatCard(statRow, "已录\n0 段")
+        statSensText = makeStatCard(statRow, "灵敏度\n适中")
+        statSilenceText = makeStatCard(statRow, "说完停\n4秒")
         root.addView(statRow)
 
         val summaryCard = makeGlassCard()
-        summaryCard.addView(makeSectionTitle("当前策略"))
+        summaryCard.addView(makeSectionTitle("自动录制规则"))
         homeSummaryText = makeText("", 13, textSub)
         summaryCard.addView(homeSummaryText)
         root.addView(summaryCard)
 
         val tipCard = makeGlassCard()
-        tipCard.addView(makeSectionTitle("交互提示"))
+        tipCard.addView(makeSectionTitle("怎么用"))
         tipCard.addView(
             makeText(
-                "• 直接轻点底部液态玻璃按钮切换页面\n" +
-                    "• 按住底部玻璃栏左右拖动，页面与胶囊 1:1 实时跟手\n" +
-                    "• 松开后按速度惯性吸附，带果冻回弹\n" +
-                    "• 录音保存在：内部存储/Music/SleepTalk/（.wav）",
+                "1. 睡前点「开始监听」，手机放床头，熄屏就行\n" +
+                    "2. 你说话时会自动分段录下来，安静下来自动收尾\n" +
+                    "3. 早上到「录音」里回放：拖波形、±5秒、倍速、收藏都行\n" +
+                    "4. 底部玻璃条：手指按到哪就切到哪，按住左右拖也跟手\n" +
+                    "5. 录好的文件在 Music/SleepTalk/ 里，也能分享和删除",
                 13,
                 textSub
             )
@@ -515,12 +563,12 @@ class MainActivity : Activity() {
         val scroll = makePageScroll()
         val root = scroll.getChildAt(0) as LinearLayout
 
-        root.addView(makeHeader("录音工坊", "WAVEFORM PLAYER · $versionTag"))
+        root.addView(makeHeader("梦话录音", "点一条就能听 · $versionTag"))
 
         val playerCard = makeGlassCard()
-        playerCard.addView(makeSectionTitle("内置播放器"))
+        playerCard.addView(makeSectionTitle("播放器"))
 
-        playerTitle = makeText("未选择录音", 14, textMain)
+        playerTitle = makeText("还没选录音，点下面任意一条开始听", 14, textMain)
         playerCard.addView(playerTitle)
 
         playerTime = makeText("00:00 / 00:00", 12, textSub)
@@ -583,7 +631,7 @@ class MainActivity : Activity() {
         root.addView(playerCard)
 
         val listCard = makeGlassCard()
-        listCard.addView(makeSectionTitle("录音库"))
+        listCard.addView(makeSectionTitle("录到的梦话"))
 
         listStatsText = makeText("共 0 段", 12, textSub)
         listCard.addView(listStatsText)
@@ -597,7 +645,7 @@ class MainActivity : Activity() {
         ctrlRow.addView(filterFavBtn)
         ctrlRow.addView(makeRowButton("刷新列表") {
             refreshRecordings()
-            Toast.makeText(this@MainActivity, "已刷新", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this@MainActivity, "列表已更新", Toast.LENGTH_SHORT).show()
         })
         listCard.addView(ctrlRow)
 
@@ -619,34 +667,35 @@ class MainActivity : Activity() {
         val scroll = makePageScroll()
         val root = scroll.getChildAt(0) as LinearLayout
 
-        root.addView(makeHeader("参数调校", "PRECISION AUDIO ENGINE · $versionTag"))
+        root.addView(makeHeader("设置", "按你的习惯调一调，不改也能直接用 · $versionTag"))
 
         val sensCard = makeGlassCard()
-        sensCard.addView(makeSectionTitle("灵敏度与环境校准"))
+        sensCard.addView(makeSectionTitle("说话多大才录（灵敏度）"))
 
-        sensitivityValueText = makeText("灵敏度：${prefs.getInt("sens", 60)}", 13, textMain)
+        val initSens = prefs.getInt("sens", 60)
+        sensitivityValueText = makeText("灵敏度：$initSens · ${sensWord(initSens)}", 13, textMain)
         sensCard.addView(sensitivityValueText)
 
         sensitivitySlider = makeGlassSlider(
             minVal = 0f,
             maxVal = 100f,
-            init = prefs.getInt("sens", 60).toFloat(),
+            init = initSens.toFloat(),
             step = 1f
         ) { v ->
             prefs.edit().putInt("sens", v).apply()
-            sensitivityValueText.text = "灵敏度：$v"
-            thresholdText.text = "触发阈值：${sensitivityToThreshold(v)}（安静时 RMS 通常 < 200）"
+            sensitivityValueText.text = "灵敏度：$v · ${sensWord(v)}"
+            thresholdText.text = "往右拖更容易录到，往左拖更干净（当前触发线 ${sensitivityToThreshold(v)}）"
         }
         sensCard.addView(sensitivitySlider)
 
         thresholdText = makeText(
-            "触发阈值：${sensitivityToThreshold(sensitivitySlider.intValue())}（安静时 RMS 通常 < 200）",
+            "往右拖更容易录到，往左拖更干净（当前触发线 ${sensitivityToThreshold(initSens)}）",
             12,
             textSub
         )
         sensCard.addView(thresholdText)
 
-        calibrateBtn = makeSmallButton("测 3 秒环境音，自动设定灵敏度") {
+        calibrateBtn = makeSmallButton("自动听 3 秒环境音，帮我选灵敏度") {
             calibrateEnvironment()
         }
         calibrateBtn.layoutParams = LinearLayout.LayoutParams(
@@ -654,62 +703,91 @@ class MainActivity : Activity() {
             dp(44)
         ).apply { topMargin = dp(6) }
         sensCard.addView(calibrateBtn)
+
+        val recommendBtn = makeSmallButton("套用推荐设置（省心，不用自己想）") {
+            prefs.edit()
+                .putInt("holdoff", 0)
+                .putInt("silence", 4)
+                .putInt("max_clip_sec", 30)
+                .putInt("auto_stop_hours", 8)
+                .putInt("min_clip_ms", 800)
+                .putBoolean("filter", true)
+                .apply()
+            Toast.makeText(
+                this@MainActivity,
+                "已套用推荐设置：立刻开始听、说完安静 4 秒收尾、单段最长 30 秒、听满 8 小时自动停、自动过滤杂音",
+                Toast.LENGTH_LONG
+            ).show()
+            recreate()
+        }
+        recommendBtn.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(44)
+        ).apply { topMargin = dp(6) }
+        sensCard.addView(recommendBtn)
         root.addView(sensCard)
 
         val ruleCard = makeGlassCard()
-        ruleCard.addView(makeSectionTitle("分段与自动停止"))
+        ruleCard.addView(makeSectionTitle("什么时候开始听、什么时候收尾"))
 
-        val holdLabel = makeText("启动延迟：${prefs.getInt("holdoff", 0)} 分钟", 13, textMain)
+        val initHold = prefs.getInt("holdoff", 0)
+        val holdLabel = makeText(
+            if (initHold == 0) "躺下后立刻开始听" else "躺下后等 $initHold 分钟再开始听（免得把上床的动静录进去）",
+            13,
+            textMain
+        )
         ruleCard.addView(holdLabel)
-        ruleCard.addView(makeGlassSlider(0f, 30f, prefs.getInt("holdoff", 0).toFloat(), 1f) { v ->
+        ruleCard.addView(makeGlassSlider(0f, 30f, initHold.toFloat(), 1f) { v ->
             prefs.edit().putInt("holdoff", v).apply()
-            holdLabel.text = "启动延迟：$v 分钟"
+            holdLabel.text = if (v == 0) "躺下后立刻开始听" else "躺下后等 $v 分钟再开始听（免得把上床的动静录进去）"
         })
 
-        val silLabel = makeText("安静结束片段：${prefs.getInt("silence", 4)} 秒", 13, textMain)
+        val initSil = prefs.getInt("silence", 4)
+        val silLabel = makeText("说完安静 $initSil 秒，就自动结束这一段", 13, textMain)
         ruleCard.addView(silLabel)
-        ruleCard.addView(makeGlassSlider(2f, 15f, prefs.getInt("silence", 4).toFloat(), 1f) { v ->
+        ruleCard.addView(makeGlassSlider(2f, 15f, initSil.toFloat(), 1f) { v ->
             prefs.edit().putInt("silence", v).apply()
-            silLabel.text = "安静结束片段：$v 秒"
+            silLabel.text = "说完安静 $v 秒，就自动结束这一段"
         })
 
-        val maxLabel = makeText("单段最长：${prefs.getInt("max_clip_sec", 30)} 秒", 13, textMain)
+        val initMax = prefs.getInt("max_clip_sec", 30)
+        val maxLabel = makeText("一段最长录 $initMax 秒", 13, textMain)
         ruleCard.addView(maxLabel)
-        ruleCard.addView(makeGlassSlider(10f, 120f, prefs.getInt("max_clip_sec", 30).toFloat(), 5f) { v ->
+        ruleCard.addView(makeGlassSlider(10f, 120f, initMax.toFloat(), 5f) { v ->
             prefs.edit().putInt("max_clip_sec", v).apply()
-            maxLabel.text = "单段最长：$v 秒"
+            maxLabel.text = "一段最长录 $v 秒"
         })
 
         val initAuto = prefs.getInt("auto_stop_hours", 0)
         val autoLabel = makeText(
-            if (initAuto == 0) "自动停止：不自动停止" else "自动停止：$initAuto 小时后停止",
+            if (initAuto == 0) "听多久都不会自己停" else "听满 $initAuto 小时自动停",
             13,
             textMain
         )
         ruleCard.addView(autoLabel)
         ruleCard.addView(makeGlassSlider(0f, 12f, initAuto.toFloat(), 1f) { v ->
             prefs.edit().putInt("auto_stop_hours", v).apply()
-            autoLabel.text = if (v == 0) "自动停止：不自动停止" else "自动停止：$v 小时后停止"
+            autoLabel.text = if (v == 0) "听多久都不会自己停" else "听满 $v 小时自动停"
         })
         root.addView(ruleCard)
 
         val filterCard = makeGlassCard()
-        filterCard.addView(makeSectionTitle("杂音过滤"))
+        filterCard.addView(makeSectionTitle("自动丢掉没用的声音"))
 
         val initMinTenths = (prefs.getInt("min_clip_ms", 800) / 100).coerceIn(3, 30)
         val minLabel = makeText(
-            String.format(Locale.US, "最小有效片段：%.1f 秒", initMinTenths / 10.0),
+            String.format(Locale.US, "短于 %.1f 秒的声音不保存", initMinTenths / 10.0),
             13,
             textMain
         )
         filterCard.addView(minLabel)
         filterCard.addView(makeGlassSlider(3f, 30f, initMinTenths.toFloat(), 1f) { v ->
             prefs.edit().putInt("min_clip_ms", v * 100).apply()
-            minLabel.text = String.format(Locale.US, "最小有效片段：%.1f 秒", v / 10.0)
+            minLabel.text = String.format(Locale.US, "短于 %.1f 秒的声音不保存", v / 10.0)
         })
 
         filterSwitch = Switch(this).apply {
-            text = "过滤低音量 / 短促杂音"
+            text = "自动丢掉太小声、太短的杂音（推荐开）"
             textSize = 13f
             setTextColor(textMain)
             isChecked = prefs.getBoolean("filter", true)
@@ -729,10 +807,10 @@ class MainActivity : Activity() {
         val scroll = makePageScroll()
         val root = scroll.getChildAt(0) as LinearLayout
 
-        root.addView(makeHeader("外观工坊", "LIQUID GLASS UI · $versionTag"))
+        root.addView(makeHeader("外观", "换个颜色和背景，看着舒服就行 · $versionTag"))
 
         val themeCard = makeGlassCard()
-        themeCard.addView(makeSectionTitle("主题强调色"))
+        themeCard.addView(makeSectionTitle("主题颜色（点一下换色）"))
         val dotsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -760,48 +838,48 @@ class MainActivity : Activity() {
         root.addView(themeCard)
 
         val bgCard = makeGlassCard()
-        bgCard.addView(makeSectionTitle("自定义背景图片"))
+        bgCard.addView(makeSectionTitle("背景图（想换就换）"))
 
-        bgStatusText = makeText("当前：默认深色渐变", 13, textSub)
+        bgStatusText = makeText("现在用的是默认深色背景", 13, textSub)
         bgCard.addView(bgStatusText)
 
         val pickRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        pickRow.addView(makeRowButton("从相册选择图片") { pickBackgroundImage() })
-        pickRow.addView(makeRowButton("恢复默认背景") { clearBackgroundImage() })
+        pickRow.addView(makeRowButton("从相册选一张") { pickBackgroundImage() })
+        pickRow.addView(makeRowButton("换回默认背景") { clearBackgroundImage() })
         bgCard.addView(space(6))
         bgCard.addView(pickRow)
 
         val dimVal = prefs.getInt("bg_dim", 45)
-        val dimLabel = makeText("背景暗化遮罩：$dimVal%", 13, textMain)
+        val dimLabel = makeText("背景压暗：$dimVal%（数字大一点，字更清楚）", 13, textMain)
         bgCard.addView(space(10))
         bgCard.addView(dimLabel)
         bgCard.addView(makeGlassSlider(0f, 85f, dimVal.toFloat(), 1f) { v ->
             prefs.edit().putInt("bg_dim", v).apply()
-            dimLabel.text = "背景暗化遮罩：$v%"
+            dimLabel.text = "背景压暗：$v%（数字大一点，字更清楚）"
             applyBackgroundSettings()
         })
         root.addView(bgCard)
 
         val glassCard = makeGlassCard()
-        glassCard.addView(makeSectionTitle("液态玻璃质感"))
+        glassCard.addView(makeSectionTitle("底部玻璃条"))
 
         val glassVal = prefs.getInt("glass_alpha", 88)
-        val glassLabel = makeText("玻璃通透度：$glassVal%", 13, textMain)
+        val glassLabel = makeText("玻璃不透明度：$glassVal%（越高越不透字）", 13, textMain)
         glassCard.addView(glassLabel)
         glassCard.addView(makeGlassSlider(35f, 100f, glassVal.toFloat(), 1f) { v ->
             prefs.edit().putInt("glass_alpha", v).apply()
-            glassLabel.text = "玻璃通透度：$v%"
+            glassLabel.text = "玻璃不透明度：$v%（越高越不透字）"
             applyGlassOpacity(v)
         })
 
         glassCard.addView(space(8))
         glassCard.addView(
             makeText(
-                "底部导航为液态玻璃材质：\n" +
-                    "• 轻点任意按钮立即稳定切换到对应页\n" +
-                    "• 按住左右拖动，页面与胶囊 1:1 跟手\n" +
-                    "• 松手按速度惯性 + 弹簧果冻回弹吸附\n" +
-                    "• 仅在底部导航栏内横向拖动才会切页",
+                "底部玻璃条怎么玩：\n" +
+                    "• 手指按到哪个按钮，就立刻切到那一页\n" +
+                    "• 按住不松左右滑，页面和发光胶囊跟着手指走\n" +
+                    "• 松手会自己滑到最近的一页\n" +
+                    "• 玻璃条以外的空白处，手指可以正常滚动页面",
                 12,
                 textSub
             )
@@ -865,7 +943,7 @@ class MainActivity : Activity() {
         if (!f.exists()) {
             bgImage.setImageDrawable(null)
             bgImage.visibility = View.GONE
-            if (::bgStatusText.isInitialized) bgStatusText.text = "当前：默认深色渐变"
+            if (::bgStatusText.isInitialized) bgStatusText.text = "现在用的是默认深色背景"
             applyBackgroundSettings()
             return
         }
@@ -886,11 +964,11 @@ class MainActivity : Activity() {
                 if (bmp != null) {
                     bgImage.setImageBitmap(bmp)
                     bgImage.visibility = View.VISIBLE
-                    if (::bgStatusText.isInitialized) bgStatusText.text = "当前：自定义相册图片"
+                    if (::bgStatusText.isInitialized) bgStatusText.text = "现在用的是你选的图片"
                 } else {
                     bgImage.setImageDrawable(null)
                     bgImage.visibility = View.GONE
-                    if (::bgStatusText.isInitialized) bgStatusText.text = "当前：默认深色渐变"
+                    if (::bgStatusText.isInitialized) bgStatusText.text = "现在用的是默认深色背景"
                 }
                 applyBackgroundSettings()
             }
@@ -1006,7 +1084,13 @@ class MainActivity : Activity() {
 
         recordingsContainer.removeAllViews()
         if (displayedItems.isEmpty()) {
-            recordingsContainer.addView(makeText("还没有符合条件的录音。", 13, textSub))
+            recordingsContainer.addView(
+                makeText(
+                    if (showFavoritesOnly) "还没有收藏的录音，点某条下面的「☆ 收藏」就能收藏。" else "还没有录音。到「监听」页点「开始监听」，睡一觉就有了。",
+                    13,
+                    textSub
+                )
+            )
             return
         }
 
@@ -1193,7 +1277,7 @@ class MainActivity : Activity() {
         isPrepared = false
         isPlaying = false
         if (::playPauseBtn.isInitialized) playPauseBtn.text = "▶ 播放"
-        if (::playerTitle.isInitialized) playerTitle.text = "未选择录音"
+        if (::playerTitle.isInitialized) playerTitle.text = "还没选录音，点下面任意一条开始听"
         if (::playerTime.isInitialized) playerTime.text = "00:00 / 00:00"
         if (::playerScrub.isInitialized) {
             playerScrub.setSeed(42)
@@ -1263,7 +1347,7 @@ class MainActivity : Activity() {
         }
         calibrateBtn.isEnabled = false
         calibrateBtn.alpha = 0.6f
-        calibrateBtn.text = "正在测 3 秒环境音，请保持安静..."
+        calibrateBtn.text = "正在听环境音，请安静 3 秒..."
         Thread {
             var sum = 0.0
             var maxRms = 0
@@ -1327,17 +1411,16 @@ class MainActivity : Activity() {
                 if (isFinishing) return@runOnUiThread
                 calibrateBtn.isEnabled = true
                 calibrateBtn.alpha = 1f
-                calibrateBtn.text = "测 3 秒环境音，自动设定灵敏度"
+                calibrateBtn.text = "自动听 3 秒环境音，帮我选灵敏度"
                 if (samples == 0) {
-                    Toast.makeText(this, "测量失败，请检查麦克风权限", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "没听到麦克风声音，请检查麦克风权限", Toast.LENGTH_SHORT).show()
                     return@runOnUiThread
                 }
                 val avg = (sum / samples).toInt()
                 val target = max(350, max(avg * 3, maxRms * 2 + 200))
                 val sens = thresholdToSensitivity(target).coerceIn(20, 90)
                 sensitivitySlider.setValue(sens.toFloat(), true)
-                val th = sensitivityToThreshold(sens)
-                Toast.makeText(this, "环境均值 $avg，已设为灵敏度 $sens（阈值 $th）", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "已经按房间的安静程度帮你调好了：${sensShort(sens)}（${sensWord(sens)}）", Toast.LENGTH_LONG).show()
             }
         }.start()
     }
