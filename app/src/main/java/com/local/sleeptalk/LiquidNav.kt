@@ -265,22 +265,23 @@ class LiquidGlassNavBar(context: Context) : View(context) {
 
     private fun rebuildShaders() {
         if (geoW <= 0 || geoH <= 0 || tabW <= 0f) return
-        val af = alphaFactor
+        // 底板保持“磨砂不透字”：通透度滑块只做轻微调节，避免后面文字透出来
+        val af = 0.55f + 0.45f * alphaFactor
         fun a(color: Int, alpha: Int): Int {
             val al = (alpha * af).toInt().coerceIn(0, 255)
             return (color and 0x00FFFFFF) or (al shl 24)
         }
 
-        // 玻璃底板：左上冷白 → 中部烟蓝 → 底部深墨
+        // 玻璃底板：顶部冷蓝磨砂 → 底部深墨，基本不透明但保留玻璃光泽
         bodyShader = LinearGradient(
             barRect.left, barRect.top, barRect.right, barRect.bottom,
             intArrayOf(
-                a(Color.WHITE, 150),
-                a(Color.rgb(140, 186, 226), 76),
-                a(Color.rgb(24, 42, 62), 140),
-                a(Color.rgb(6, 12, 20), 205)
+                a(Color.rgb(46, 70, 98), 252),
+                a(Color.rgb(22, 40, 62), 253),
+                a(Color.rgb(11, 23, 40), 255),
+                a(Color.rgb(5, 11, 20), 255)
             ),
-            floatArrayOf(0f, 0.26f, 0.68f, 1f),
+            floatArrayOf(0f, 0.30f, 0.70f, 1f),
             Shader.TileMode.CLAMP
         )
 
