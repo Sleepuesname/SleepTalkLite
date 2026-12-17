@@ -24,40 +24,6 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
 
-      - name: Fix Kotlin Compile Errors
-        run: |
-          python3 - << 'PY'
-          import re
-          p = 'app/src/main/java/com/local/sleeptalk/MainActivity.kt'
-          s = open(p, encoding='utf-8').read()
-
-          # 修复 Color.argb(120, accentColor) 这种两参数写法
-          s = re.sub(
-              r'Color\.argb\(\s*(\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)',
-              r'withAlpha(\2, \1)',
-              s
-          )
-
-          # 修复 Color.argb(140, Color.red(x), Color.green(x), Color.blue(x))
-          s = re.sub(
-              r'Color\.argb\(\s*(\d+)\s*,\s*Color\.red\(([^)]+)\)\s*,\s*Color\.green\([^)]+\)\s*,\s*Color\.blue\([^)]+\)\s*\)',
-              r'withAlpha(\2, \1)',
-              s
-          )
-
-          # 兼容之前版本的透明背景写法
-          s = s.replace(
-              'background = Color.TRANSPARENT',
-              'setBackgroundColor(Color.TRANSPARENT)'
-          )
-
-          if 'fun withAlpha(' not in s:
-              s += '\n\nprivate fun withAlpha(color: Int, alpha: Int): Int {\n    return (color and 0x00FFFFFF) or (alpha.coerceIn(0, 255) shl 24)\n}\n'
-
-          open(p, 'w', encoding='utf-8').write(s)
-          print('Patched MainActivity.kt')
-          PY
-
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
