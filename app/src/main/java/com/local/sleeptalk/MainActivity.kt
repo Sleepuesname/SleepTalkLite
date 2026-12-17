@@ -12,6 +12,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
@@ -32,6 +33,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.Choreographer
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
@@ -367,9 +369,13 @@ class MainActivity : Activity() {
         pageHost.addPage(pageSettings)
         pageHost.addPage(pageAppearance)
 
-        // 底部导航栏是唯一驱动源：所有动画帧同时驱动胶囊与页面，保证 1:1 同步
+        // 拖动：导航栏每帧 progress 直接驱动页面 1:1 跟手
         navBar.onProgress = { p ->
             pageHost.setPosFromNav(p)
+        }
+        // 轻点：页面立即切换（不穿页），只有胶囊飞过去
+        navBar.onTabTap = { idx ->
+            pageHost.snapTo(idx)
         }
 
         setContentView(root)
@@ -1799,6 +1805,12 @@ class PageHost(context: Context) : FrameLayout(context) {
         applyPos()
     }
 
+    // 轻点导航按钮：立即切到目标页（不穿过中间页）
+    fun snapTo(idx: Int) {
+        pos = idx.coerceIn(0, maxPos).toFloat()
+        applyPos()
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         applyPos()
@@ -1819,14 +1831,12 @@ class PageHost(context: Context) : FrameLayout(context) {
             v.translationX = delta * w
             if (dist < 1.02f) {
                 val f = dist.coerceIn(0f, 1f)
-                val sc = 1f - 0.055f * f
+                val sc = 1f - 0.045f * f
                 v.scaleX = sc
                 v.scaleY = sc
-                v.alpha = 1f - 0.40f * f * f
             } else {
-                v.scaleX = 0.945f
-                v.scaleY = 0.945f
-                v.alpha = 0f
+                v.scaleX = 0.955f
+                v.scaleY = 0.955f
             }
         }
     }
@@ -1839,6 +1849,7 @@ class LiquidGlassNavBar(context: Context) : View(context) {
 
     var accentColor: Int = Color.parseColor("#38BDF8")
     var onProgress: ((Float) -> Unit)? = null
+    var onTabTap: ((Int) -> Unit)? = null
     var onSettle: ((Int) -> Unit)? = null
 
     private val d = resources.displayMetrics.density
@@ -1911,11 +1922,15 @@ class LiquidGlassNavBar(context: Context) : View(context) {
     private var glowShader: Shader? = null
     private var glowRadius = 0f
 
-    // 弹簧参数（tabs 为单位）：ζ≈0.66，略带果冻回弹
-    private val springK = 260f
-    private val springC = 21.5f
+    // 弹簧参数（tabs 为单位）：ζ≈0.92，快速稳定、不来回抖
+    private val springK = 300f
+    private val springC = 32f
+    private var springDrivesPages = false
+    private var settledTab = 0
+    private val glowMatrix = Matrix()
 
     init {
+        isClickable = true
         buildStarPath()
     }
 
@@ -2088,11 +2103,11 @@ class LiquidGlassNavBar(context: Context) : View(context) {
             progress += velocity * dt
 
             val decay = 1f - exp(-dt * 14f)
-            val targetStretch = (abs(velocity) / 11f).coerceIn(0f, 1f)
+            val targetStretch = (abs(velocity) / 20f).coerceIn(0f, 0.6f)
             stretch += (targetStretch - stretch) * decay
-            press += (0f - press) * (1f - exp(-dt * 20f))
+            press += (0f - press) * (1f - exp(-dt * 22f))
 
-            if (abs(progress - springTarget) < 0.0012f && abs(velocity) < 0.02f) {
+            if (abs(progress - springTarget) < 0.0015f && abs(velocity) < 0.03f) {
                 progress = springTarget
                 velocity = 0f
                 stretch = 0f
@@ -2100,20 +2115,29 @@ class LiquidGlassNavBar(context: Context) : View(context) {
                 springing = false
                 lastFrameNanos = 0L
                 val idx = round(progress).toInt().coerceIn(0, tabCount - 1)
-                onProgress?.invoke(progress.coerceIn(0f, 3f))
+                if (springDrivesPages) {
+                    onProgress?.invoke(progress.coerceIn(0f, 3f))
+                }
+                if (idx != settledTab) {
+                    settledTab = idx
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
                 invalidate()
                 onSettle?.invoke(idx)
                 return
             }
 
-            onProgress?.invoke(progress.coerceIn(0f, 3f))
+            if (springDrivesPages) {
+                onProgress?.invoke(progress.coerceIn(0f, 3f))
+            }
             invalidate()
             choreographer.postFrameCallback(this)
         }
     }
 
-    private fun startSpring(target: Float) {
+    private fun startSpring(target: Float, drivePages: Boolean) {
         springTarget = target.coerceIn(0f, 3f)
+        springDrivesPages = drivePages
         springing = true
         lastFrameNanos = 0L
         choreographer.removeFrameCallback(frameCallback)
@@ -2161,7 +2185,7 @@ class LiquidGlassNavBar(context: Context) : View(context) {
                     vt?.computeCurrentVelocity(1000)
                     val vx = vt?.xVelocity ?: 0f
                     velocity = vx / tabW
-                    stretch = (abs(velocity) / 10f).coerceIn(0f, 1f)
+                    stretch = (abs(velocity) / 16f).coerceIn(0f, 0.8f)
                     onProgress?.invoke(progress.coerceIn(0f, 3f))
                     invalidate()
                 }
@@ -2175,25 +2199,36 @@ class LiquidGlassNavBar(context: Context) : View(context) {
                 vt?.recycle()
                 velocityTracker = null
                 val tabsVel = vx / tabW
+                val cancelled = event.actionMasked == MotionEvent.ACTION_CANCEL
 
-                val target: Int
-                if (!isDragging || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-                    // 轻点：立刻稳定切到对应页（拖动被取消时回到最近页）
-                    target = if (isDragging) round(progress).toInt().coerceIn(0, tabCount - 1) else downTab
+                if (!isDragging) {
+                    // 轻点：页面立即切到目标页，胶囊单独飞过去，不穿中间页
+                    val target = downTab.coerceIn(0, tabCount - 1)
                     velocity = 0f
-                } else {
-                    val projected = progress + tabsVel * 0.16f
-                    val cand: Int = if (abs(tabsVel) > 4.5f) {
-                        if (tabsVel > 0f) ceil(progress).toInt() else floor(progress).toInt()
-                    } else {
-                        round(projected).toInt()
-                    }
-                    target = cand.coerceIn(0, tabCount - 1)
-                    velocity = tabsVel.coerceIn(-20f, 20f)
+                    isDown = false
+                    stretch = 0f
+                    onTabTap?.invoke(target)
+                    startSpring(target.toFloat(), false)
+                    return true
                 }
+
+                // 拖动松手：按位置 + 速度选目标页，页面跟着胶囊一起弹回，最多吸附相邻页
+                val cur = progress.coerceIn(0f, 3f)
+                var target: Int = when {
+                    cancelled -> round(cur).toInt()
+                    abs(tabsVel) > 5f -> if (tabsVel > 0f) ceil(cur).toInt() else floor(cur).toInt()
+                    else -> round(cur + tabsVel * 0.14f).toInt()
+                }
+                val lo = floor(cur).toInt().coerceIn(0, tabCount - 1)
+                val hi = ceil(cur).toInt().coerceIn(0, tabCount - 1)
+                if (target < lo) target = lo
+                if (target > hi) target = hi
+                target = target.coerceIn(0, tabCount - 1)
+
+                velocity = tabsVel.coerceIn(-8f, 8f)
                 isDown = false
                 isDragging = false
-                startSpring(target.toFloat())
+                startSpring(target.toFloat(), true)
                 return true
             }
         }
@@ -2238,16 +2273,14 @@ class LiquidGlassNavBar(context: Context) : View(context) {
         canvas.drawRoundRect(barRect, barRadius, barRadius, fillPaint)
         fillPaint.shader = null
 
-        // 2. 选中位置的折射散射光（裁剪在底板内）
+        // 2. 选中位置的折射散射光（平移 Shader 本地矩阵后画底板，避免每帧 clipPath）
         val gs = glowShader
         if (gs != null) {
-            canvas.save()
-            canvas.clipPath(barPath)
-            canvas.translate(cappedCx, centerY)
+            glowMatrix.setTranslate(cappedCx, centerY)
+            gs.setLocalMatrix(glowMatrix)
             fillPaint.shader = gs
-            canvas.drawCircle(0f, 0f, glowRadius, fillPaint)
+            canvas.drawRoundRect(barRect, barRadius, barRadius, fillPaint)
             fillPaint.shader = null
-            canvas.restore()
         }
 
         // 3. 顶部镜面高光弧
