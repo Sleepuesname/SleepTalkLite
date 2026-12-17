@@ -19,7 +19,6 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -48,7 +47,9 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -61,11 +62,24 @@ import kotlin.math.round
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+private fun withAlpha(color: Int, alpha: Int): Int {
+    return (color and 0x00FFFFFF) or (alpha.coerceIn(0, 255) shl 24)
+}
+
+private fun blendColor(c1: Int, c2: Int, f: Float): Int {
+    val t = f.coerceIn(0f, 1f)
+    val a = (Color.alpha(c1) + (Color.alpha(c2) - Color.alpha(c1)) * t).toInt()
+    val r = (Color.red(c1) + (Color.red(c2) - Color.red(c1)) * t).toInt()
+    val g = (Color.green(c1) + (Color.green(c2) - Color.green(c1)) * t).toInt()
+    val b = (Color.blue(c1) + (Color.blue(c2) - Color.blue(c1)) * t).toInt()
+    return Color.argb(a, r, g, b)
+}
+
 class MainActivity : Activity() {
 
     private lateinit var bgImage: ImageView
     private lateinit var bgDim: View
-    private lateinit var pager: SwipePagerHost
+    private lateinit var pageHost: PageHost
     private lateinit var navBar: LiquidGlassNavBar
 
     private lateinit var pageListen: ScrollView
@@ -73,7 +87,6 @@ class MainActivity : Activity() {
     private lateinit var pageSettings: ScrollView
     private lateinit var pageAppearance: ScrollView
 
-    // 监听页
     private lateinit var statusPill: TextView
     private lateinit var statusDetail: TextView
     private lateinit var liveWave: LiveWaveformView
@@ -85,7 +98,6 @@ class MainActivity : Activity() {
     private lateinit var statSilenceText: TextView
     private lateinit var homeSummaryText: TextView
 
-    // 录音页
     private lateinit var playerTitle: TextView
     private lateinit var playerTime: TextView
     private lateinit var playerScrub: WaveformScrubView
@@ -96,17 +108,14 @@ class MainActivity : Activity() {
     private lateinit var filterFavBtn: Button
     private lateinit var recordingsContainer: LinearLayout
 
-    // 设置页
     private lateinit var sensitivityValueText: TextView
     private lateinit var sensitivitySlider: GlassSlider
     private lateinit var thresholdText: TextView
     private lateinit var calibrateBtn: Button
     private lateinit var filterSwitch: Switch
 
-    // 外观页
     private lateinit var bgStatusText: TextView
 
-    // 状态
     private var player: MediaPlayer? = null
     private var currentItem: AudioItem? = null
     private var isPrepared = false
@@ -124,26 +133,24 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("settings", Context.MODE_PRIVATE) }
 
-    // 主题色
     private var accent = Color.parseColor("#38BDF8")
     private val accentPresets = intArrayOf(
-        Color.parseColor("#38BDF8"), // 冰蓝
-        Color.parseColor("#A78BFA"), // 星紫
-        Color.parseColor("#34D399"), // 翡翠
-        Color.parseColor("#FBBF24"), // 琥珀
-        Color.parseColor("#FB7185")  // 玫瑰
+        Color.parseColor("#38BDF8"),
+        Color.parseColor("#A78BFA"),
+        Color.parseColor("#34D399"),
+        Color.parseColor("#FBBF24"),
+        Color.parseColor("#FB7185")
     )
 
     private val bgDark = Color.parseColor("#050B12")
     private val bgDark2 = Color.parseColor("#0B1D2B")
     private val cardBg = Color.parseColor("#B3122838")
-    private val cardStroke = Color.parseColor("#55FFFFFF")
+    private val cardStroke = Color.argb(90, 255, 255, 255)
     private val green = Color.parseColor("#34D399")
     private val red = Color.parseColor("#FB7185")
     private val amber = Color.parseColor("#FBBF24")
     private val textMain = Color.parseColor("#F8FAFC")
     private val textSub = Color.parseColor("#B6C7D6")
-    private val trackBg = Color.parseColor("#334155")
 
     private data class AudioItem(
         val key: String,
@@ -166,7 +173,7 @@ class MainActivity : Activity() {
                 val elapsed = SystemClock.elapsedRealtime() - RecorderService.listeningStartMs
                 statusPill.text = "● 监听中"
                 statusPill.setTextColor(green)
-                statusPill.background = roundedBg(Color.parseColor("#55103B2E"), 20f, green, 1f)
+                statusPill.background = roundedBg(withAlpha(green, 45), 20f, green, 1f)
                 statusDetail.text = "已监听 ${fmtTime(elapsed)} · 本次保存 $count 段"
                 startBtn.isEnabled = false
                 startBtn.alpha = 0.45f
@@ -175,7 +182,7 @@ class MainActivity : Activity() {
             } else {
                 statusPill.text = "○ 未监听"
                 statusPill.setTextColor(textSub)
-                statusPill.background = roundedBg(Color.parseColor("#441B3342"), 20f, cardStroke, 1f)
+                statusPill.background = roundedBg(Color.argb(70, 27, 51, 66), 20f, cardStroke, 1f)
                 statusDetail.text = "点「开始监听」后可直接熄屏"
                 startBtn.isEnabled = true
                 startBtn.alpha = 1f
@@ -223,8 +230,7 @@ class MainActivity : Activity() {
                         }
                         playerTime.text = "${fmtTime(pos.toLong())} / ${fmtTime(dur.toLong())}"
                     }
-                } catch (_: Throwable) {
-                }
+                } catch (_: Throwable) {}
             }
             handler.postDelayed(this, 50)
         }
@@ -255,21 +261,22 @@ class MainActivity : Activity() {
         }
         root.addView(bgDim)
 
-        pager = SwipePagerHost(this)
-        pager.layoutParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        )
-        root.addView(pager)
+        pageHost = PageHost(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        root.addView(pageHost)
 
         navBar = LiquidGlassNavBar(this).apply {
             accentColor = accent
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(72)
+                dp(74)
             ).apply {
                 gravity = Gravity.BOTTOM
-                setMargins(dp(14), 0, dp(14), dp(14))
+                setMargins(dp(18), 0, dp(18), dp(16))
             }
         }
         root.addView(navBar)
@@ -279,23 +286,23 @@ class MainActivity : Activity() {
         pageSettings = buildSettingsPage()
         pageAppearance = buildAppearancePage()
 
-        pager.addPage(pageListen)
-        pager.addPage(pageRecordings)
-        pager.addPage(pageSettings)
-        pager.addPage(pageAppearance)
+        pageHost.addPage(pageListen)
+        pageHost.addPage(pageRecordings)
+        pageHost.addPage(pageSettings)
+        pageHost.addPage(pageAppearance)
 
-        pager.onProgressChanged = { p ->
+        pageHost.onProgressChanged = { p ->
             navBar.setProgressFromPager(p)
         }
-        pager.onPageSettled = { idx ->
-            navBar.snapTo(idx)
+        pageHost.onPageSettled = { idx ->
+            navBar.finishSettle(idx)
         }
 
         navBar.onDragProgress = { p ->
-            pager.setPosFromNav(p)
+            pageHost.setPosFromNav(p)
         }
-        navBar.onTabSettled = { idx ->
-            pager.animateToPage(idx)
+        navBar.onRequestSettle = { idx ->
+            pageHost.animateToPage(idx)
         }
 
         setContentView(root)
@@ -312,14 +319,12 @@ class MainActivity : Activity() {
         refreshRecordings()
     }
 
-    // ================= 页面 1：监听 =================
     private fun buildListenPage(): ScrollView {
         val scroll = makePageScroll()
         val root = scroll.getChildAt(0) as LinearLayout
 
         root.addView(makeHeader("监听中心", "DREAMVOICE STUDIO · 智能声控分段录制"))
 
-        // 主监听卡片
         val hero = makeGlassCard()
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -334,7 +339,7 @@ class MainActivity : Activity() {
             textSize = 12f
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(5), dp(12), dp(5))
-            background = roundedBg(Color.parseColor("#441B3342"), 20f, cardStroke, 1f)
+            background = roundedBg(Color.argb(70, 27, 51, 66), 20f, cardStroke, 1f)
             setTextColor(textSub)
         }
         topRow.addView(statusPill)
@@ -364,7 +369,7 @@ class MainActivity : Activity() {
             if (hasAudioPermission()) startRecorderService() else requestPermissionsCompat()
         }
         startBtn.layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginEnd = dp(8) }
-        stopBtn = makePrimaryButton("停止监听", Color.parseColor("#33FB7185"), red) {
+        stopBtn = makePrimaryButton("停止监听", withAlpha(red, 50), red) {
             stopService(Intent(this@MainActivity, RecorderService::class.java))
             RecorderService.isRunning = false
             Toast.makeText(this@MainActivity, "已停止监听", Toast.LENGTH_SHORT).show()
@@ -376,7 +381,6 @@ class MainActivity : Activity() {
         hero.addView(btnRow)
         root.addView(hero)
 
-        // 3 个迷你数据卡
         val statRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -392,21 +396,20 @@ class MainActivity : Activity() {
         statSilenceText = makeStatCard(statRow, "静音截止\n4秒")
         root.addView(statRow)
 
-        // 摘要
         val summaryCard = makeGlassCard()
         summaryCard.addView(makeSectionTitle("当前策略"))
         homeSummaryText = makeText("", 13, textSub)
         summaryCard.addView(homeSummaryText)
         root.addView(summaryCard)
 
-        // 提示
         val tipCard = makeGlassCard()
-        tipCard.addView(makeSectionTitle("使用提示"))
+        tipCard.addView(makeSectionTitle("交互提示"))
         tipCard.addView(
             makeText(
-                "左右滑动页面，底部液态玻璃胶囊也会跟着手指走。\n" +
-                "录音保存在：内部存储/Music/SleepTalk/（标准 .wav）。\n" +
-                "一加保活：电池设为「无限制」+ 最近任务加锁。",
+                "• 直接轻点底部液态玻璃按钮切换页面\n" +
+                "• 按住底部玻璃栏左右拖动，页面与胶囊实时跟手\n" +
+                "• 页面本身上下滚动，不再全屏左右误切\n" +
+                "• 录音保存在：内部存储/Music/SleepTalk/（.wav）",
                 13,
                 textSub
             )
@@ -423,7 +426,7 @@ class MainActivity : Activity() {
             setTextColor(textMain)
             gravity = Gravity.CENTER
             setPadding(dp(6), dp(12), dp(6), dp(12))
-            background = roundedBg(Color.parseColor("#88122838"), 18f, cardStroke, 1f)
+            background = roundedBg(Color.argb(120, 18, 40, 56), 18f, cardStroke, 1f)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = dp(4)
                 marginEnd = dp(4)
@@ -433,7 +436,6 @@ class MainActivity : Activity() {
         return tv
     }
 
-    // ================= 页面 2：录音 =================
     private fun buildRecordingsPage(): ScrollView {
         val scroll = makePageScroll()
         val root = scroll.getChildAt(0) as LinearLayout
@@ -467,8 +469,7 @@ class MainActivity : Activity() {
                         player?.seekTo((frac * dur).toInt())
                         playerTime.text = "${fmtTime((frac * dur).toLong())} / ${fmtTime(dur.toLong())}"
                     }
-                } catch (_: Throwable) {
-                }
+                } catch (_: Throwable) {}
             }
         }
         playerCard.addView(playerScrub)
@@ -480,7 +481,7 @@ class MainActivity : Activity() {
         row1.addView(makeSmallButton("+5秒") { seekRelative(5000) })
         row1.addView(makeSmallButton("停止") {
             stopPlaybackInternal()
-            refreshRecordings()
+            renderList()
         })
         playerCard.addView(row1)
 
@@ -535,14 +536,12 @@ class MainActivity : Activity() {
         return scroll
     }
 
-    // ================= 页面 3：设置 =================
     private fun buildSettingsPage(): ScrollView {
         val scroll = makePageScroll()
         val root = scroll.getChildAt(0) as LinearLayout
 
         root.addView(makeHeader("参数调校", "PRECISION AUDIO ENGINE"))
 
-        // 灵敏度
         val sensCard = makeGlassCard()
         sensCard.addView(makeSectionTitle("灵敏度与环境校准"))
 
@@ -561,7 +560,11 @@ class MainActivity : Activity() {
         }
         sensCard.addView(sensitivitySlider)
 
-        thresholdText = makeText("触发阈值：${sensitivityToThreshold(sensitivitySlider.intValue())}（安静时 RMS 通常 < 200）", 12, textSub)
+        thresholdText = makeText(
+            "触发阈值：${sensitivityToThreshold(sensitivitySlider.intValue())}（安静时 RMS 通常 < 200）",
+            12,
+            textSub
+        )
         sensCard.addView(thresholdText)
 
         calibrateBtn = makeSmallButton("测 3 秒环境音，自动设定灵敏度") {
@@ -571,7 +574,6 @@ class MainActivity : Activity() {
         sensCard.addView(calibrateBtn)
         root.addView(sensCard)
 
-        // 分段规则
         val ruleCard = makeGlassCard()
         ruleCard.addView(makeSectionTitle("分段与自动停止"))
 
@@ -609,12 +611,15 @@ class MainActivity : Activity() {
         })
         root.addView(ruleCard)
 
-        // 过滤
         val filterCard = makeGlassCard()
         filterCard.addView(makeSectionTitle("杂音过滤"))
 
         val initMinTenths = (prefs.getInt("min_clip_ms", 800) / 100).coerceIn(3, 30)
-        val minLabel = makeText(String.format(Locale.US, "最小有效片段：%.1f 秒", initMinTenths / 10.0), 13, textMain)
+        val minLabel = makeText(
+            String.format(Locale.US, "最小有效片段：%.1f 秒", initMinTenths / 10.0),
+            13,
+            textMain
+        )
         filterCard.addView(minLabel)
         filterCard.addView(makeGlassSlider(3f, 30f, initMinTenths.toFloat(), 1f) { v ->
             prefs.edit().putInt("min_clip_ms", v * 100).apply()
@@ -637,14 +642,12 @@ class MainActivity : Activity() {
         return scroll
     }
 
-    // ================= 页面 4：外观 =================
     private fun buildAppearancePage(): ScrollView {
         val scroll = makePageScroll()
         val root = scroll.getChildAt(0) as LinearLayout
 
         root.addView(makeHeader("外观工坊", "LIQUID GLASS · 个性化主题"))
 
-        // 主题色
         val themeCard = makeGlassCard()
         themeCard.addView(makeSectionTitle("主题强调色"))
         val dotsRow = LinearLayout(this).apply {
@@ -654,7 +657,12 @@ class MainActivity : Activity() {
         }
         for (c in accentPresets) {
             val dot = View(this).apply {
-                background = roundedBg(c, 20f, if (c == accent) Color.WHITE else Color.argb(80, 255, 255, 255), if (c == accent) 2f else 1f)
+                background = roundedBg(
+                    c,
+                    20f,
+                    if (c == accent) Color.WHITE else Color.argb(80, 255, 255, 255),
+                    if (c == accent) 2f else 1f
+                )
                 layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
                     marginEnd = dp(12)
                 }
@@ -668,7 +676,6 @@ class MainActivity : Activity() {
         themeCard.addView(dotsRow)
         root.addView(themeCard)
 
-        // 背景
         val bgCard = makeGlassCard()
         bgCard.addView(makeSectionTitle("自定义背景图片"))
 
@@ -692,7 +699,6 @@ class MainActivity : Activity() {
         })
         root.addView(bgCard)
 
-        // 玻璃
         val glassCard = makeGlassCard()
         glassCard.addView(makeSectionTitle("液态玻璃质感"))
 
@@ -708,7 +714,10 @@ class MainActivity : Activity() {
         glassCard.addView(space(8))
         glassCard.addView(
             makeText(
-                "底部导航栏支持手指左右拖动，选中胶囊会实时跟手，松手后自动吸附到最近页面。",
+                "底部导航为 iOS 26 风格液态玻璃：\n" +
+                "• 轻点按钮可切换页面\n" +
+                "• 按住左右拖动，胶囊拉伸且页面实时跟手\n" +
+                "• 松手自动吸附到最近一页",
                 12,
                 textSub
             )
@@ -718,7 +727,6 @@ class MainActivity : Activity() {
         return scroll
     }
 
-    // ================= 背景与玻璃 =================
     private fun getBgFile(): File = File(filesDir, "custom_bg.img")
 
     private fun pickBackgroundImage() {
@@ -820,9 +828,9 @@ class MainActivity : Activity() {
             navBg.alpha = alphaVal
             navBar.background = navBg
         }
+        navBar.setGlassAlpha(pct)
     }
 
-    // ================= 列表与播放器 =================
     private fun refreshRecordings() {
         val items = mutableListOf<AudioItem>()
         val favorites = prefs.getStringSet("favorites", emptySet()) ?: emptySet()
@@ -870,8 +878,7 @@ class MainActivity : Activity() {
                     items.add(AudioItem(key, uri, null, name, dateMs, dur, size, favorites.contains(key)))
                 }
             }
-        } catch (_: Throwable) {
-        }
+        } catch (_: Throwable) {}
 
         try {
             val dir = getExternalFilesDir("Recordings")
@@ -887,8 +894,7 @@ class MainActivity : Activity() {
                     items.add(AudioItem(key, null, f.absolutePath, f.name, f.lastModified(), dur, size, favorites.contains(key)))
                 }
             }
-        } catch (_: Throwable) {
-        }
+        } catch (_: Throwable) {}
 
         items.sortByDescending { it.timeMs }
         allItems = items
@@ -909,7 +915,7 @@ class MainActivity : Activity() {
         for (item in displayedItems.take(100)) {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = roundedBg(Color.parseColor("#66102432"), 16f, Color.parseColor("#44FFFFFF"), 1f)
+                background = roundedBg(Color.argb(140, 16, 36, 50), 16f, Color.argb(90, 255, 255, 255), 1f)
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -964,37 +970,101 @@ class MainActivity : Activity() {
             return
         }
         stopPlaybackInternal()
-
+        var p: MediaPlayer? = null
         try {
-            val p = MediaPlayer()
-            if (item.uri != null) p.setDataSource(this, item.uri)
-            else if (item.path != null) p.setDataSource(item.path)
-            else return
-
-            p.prepare()
-            p.setOnCompletionListener {
-                if (autoNext) playNext() else {
-                    stopPlaybackInternal()
-                    refreshRecordings()
+            p = MediaPlayer()
+            when {
+                item.uri != null -> p.setDataSource(this, item.uri)
+                item.path != null -> p.setDataSource(item.path)
+                else -> {
+                    p.release()
+                    return
                 }
             }
-
+            p.prepare()
+            p.setOnCompletionListener {
+                handler.post {
+                    if (autoNext) playNext() else {
+                        stopPlaybackInternal()
+                        renderList()
+                    }
+                }
+            }
             player = p
             currentItem = item
             isPrepared = true
             isPlaying = true
             applySpeed(p)
             p.start()
-
             playerScrub.setSeed(item.name.hashCode())
             playerScrub.setProgress(0f)
+            loadWaveform(item)
             playerTitle.text = "正在播放：${item.name}"
             playPauseBtn.text = "⏸ 暂停"
-            refreshRecordings()
+            renderList()
         } catch (e: Throwable) {
+            try { p?.release() } catch (_: Throwable) {}
             stopPlaybackInternal()
             Toast.makeText(this, "播放失败：${e.message}", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun loadWaveform(item: AudioItem) {
+        Thread {
+            try {
+                var input: InputStream? = null
+                if (item.uri != null) {
+                    input = contentResolver.openInputStream(item.uri)
+                } else if (item.path != null) {
+                    input = FileInputStream(item.path)
+                }
+                if (input == null) return@Thread
+
+                input.use { stream ->
+                    val allBytes = stream.readBytes()
+                    if (allBytes.size <= 44) return@Thread
+                    val dataStart = 44
+                    val pcmLen = allBytes.size - dataStart
+                    val totalSamples = pcmLen / 2
+                    if (totalSamples < 56) return@Thread
+
+                    val bars = 56
+                    val raw = FloatArray(bars)
+                    var maxAmp = 1f
+                    val chunk = totalSamples / bars
+
+                    for (b in 0 until bars) {
+                        val start = dataStart + b * chunk * 2
+                        val end = (start + chunk * 2).coerceAtMost(allBytes.size)
+                        var sum = 0.0
+                        var count = 0
+                        var i = start
+                        while (i + 1 < end) {
+                            val lo = allBytes[i].toInt() and 0xFF
+                            val hi = allBytes[i + 1].toInt()
+                            val sample = (hi shl 8) or lo
+                            sum += abs(sample).toDouble()
+                            count++
+                            i += 2
+                        }
+                        val avg = if (count > 0) (sum / count).toFloat() else 0f
+                        raw[b] = avg
+                        if (avg > maxAmp) maxAmp = avg
+                    }
+
+                    val norm = FloatArray(bars) { idx ->
+                        val v = raw[idx] / maxAmp
+                        (0.15f + 0.80f * sqrt(v.coerceIn(0f, 1f))).coerceIn(0.15f, 0.95f)
+                    }
+
+                    runOnUiThread {
+                        if (currentItem?.key == item.key) {
+                            playerScrub.setHeights(norm)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }.start()
     }
 
     private fun playNext() {
@@ -1004,7 +1074,7 @@ class MainActivity : Activity() {
         val next = if (idx >= 0 && idx + 1 < list.size) list[idx + 1] else null
         if (next != null) playItem(next) else {
             stopPlaybackInternal()
-            refreshRecordings()
+            renderList()
         }
     }
 
@@ -1021,9 +1091,8 @@ class MainActivity : Activity() {
                 isPlaying = true
                 playPauseBtn.text = "⏸ 暂停"
             }
-            refreshRecordings()
-        } catch (_: Throwable) {
-        }
+            renderList()
+        } catch (_: Throwable) {}
     }
 
     private fun seekRelative(deltaMs: Int) {
@@ -1031,8 +1100,7 @@ class MainActivity : Activity() {
         try {
             val dur = p.duration
             p.seekTo((p.currentPosition + deltaMs).coerceIn(0, max(0, dur)))
-        } catch (_: Throwable) {
-        }
+        } catch (_: Throwable) {}
     }
 
     private fun applySpeed(p: MediaPlayer) {
@@ -1040,8 +1108,7 @@ class MainActivity : Activity() {
             val params = p.playbackParams
             params.setSpeed(playbackSpeed)
             p.playbackParams = params
-        } catch (_: Throwable) {
-        }
+        } catch (_: Throwable) {}
     }
 
     private fun stopPlaybackInternal() {
@@ -1078,8 +1145,7 @@ class MainActivity : Activity() {
         try {
             if (item.uri != null) contentResolver.delete(item.uri, null, null)
             else if (item.path != null) File(item.path).delete()
-        } catch (_: Throwable) {
-        }
+        } catch (_: Throwable) {}
         val set = (prefs.getStringSet("favorites", emptySet()) ?: emptySet()).toMutableSet()
         set.remove(item.key)
         prefs.edit().putStringSet("favorites", set).apply()
@@ -1104,8 +1170,11 @@ class MainActivity : Activity() {
         }
     }
 
-    // ================= 校准与权限 =================
     private fun calibrateEnvironment() {
+        if (!hasAudioPermission()) {
+            requestPermissionsCompat()
+            return
+        }
         calibrateBtn.isEnabled = false
         calibrateBtn.text = "正在测 3 秒环境音，请保持安静..."
         Thread {
@@ -1130,14 +1199,19 @@ class MainActivity : Activity() {
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
                 )
-                val rec = AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    max(minBuf, frame * 8)
-                )
-                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                val rec = try {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        max(minBuf, frame * 8)
+                    )
+                } catch (_: Throwable) {
+                    null
+                }
+
+                if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
                     rec.startRecording()
                     val buf = ShortArray(frame)
                     val end = SystemClock.elapsedRealtime() + 3000
@@ -1157,6 +1231,8 @@ class MainActivity : Activity() {
                     }
                     try { rec.stop() } catch (_: Throwable) {}
                     rec.release()
+                } else {
+                    rec?.release()
                 }
             }
 
@@ -1225,14 +1301,18 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    // ================= UI 辅助 =================
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun space(hDp: Int): View = View(this).apply {
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(hDp))
     }
 
-    private fun roundedBg(fill: Int, radiusDp: Float, stroke: Int? = null, strokeDp: Float = 1f): GradientDrawable {
+    private fun roundedBg(
+        fill: Int,
+        radiusDp: Float,
+        stroke: Int? = null,
+        strokeDp: Float = 1f
+    ): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             setColor(fill)
@@ -1252,7 +1332,8 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             clipToPadding = false
-            setPadding(dp(16), dp(16), dp(16), dp(104))
+            setPadding(dp(16), dp(16), dp(16), dp(108))
+            isVerticalScrollBarEnabled = false
         }
         val linear = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1289,9 +1370,9 @@ class MainActivity : Activity() {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
                 intArrayOf(
-                    Color.parseColor("#44FFFFFF"),
+                    Color.argb(68, 255, 255, 255),
                     cardBg,
-                    Color.parseColor("#99102030")
+                    Color.argb(155, 16, 32, 48)
                 )
             ).apply {
                 cornerRadius = dp(24).toFloat()
@@ -1354,7 +1435,7 @@ class MainActivity : Activity() {
             textSize = 12f
             isAllCaps = false
             setTextColor(textMain)
-            background = roundedBg(Color.parseColor("#661B3A4B"), 13f, Color.argb(110, 255, 255, 255), 1f)
+            background = roundedBg(Color.argb(130, 24, 52, 68), 13f, Color.argb(110, 255, 255, 255), 1f)
             stateListAnimator = null
             setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
@@ -1416,22 +1497,12 @@ class MainActivity : Activity() {
     }
 }
 
-// ============================================================
-// 自定义滑动切页容器
-// ============================================================
-class SwipePagerHost(context: Context) : FrameLayout(context) {
+class PageHost(context: Context) : FrameLayout(context) {
 
     private val pages = mutableListOf<View>()
-    var currentPos = 0f
-        private set
+    private var currentPos = 0f
     private var maxPos = 0
     private var animator: ValueAnimator? = null
-    private var dragging = false
-    private var downX = 0f
-    private var downY = 0f
-    private var startPos = 0f
-    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-    private var velocityTracker: VelocityTracker? = null
 
     var onProgressChanged: ((Float) -> Unit)? = null
     var onPageSettled: ((Int) -> Unit)? = null
@@ -1448,22 +1519,27 @@ class SwipePagerHost(context: Context) : FrameLayout(context) {
         cancelAnim()
         currentPos = p.coerceIn(0f, maxPos.toFloat())
         applyPos(currentPos)
+        onProgressChanged?.invoke(currentPos)
     }
 
     fun animateToPage(target: Int) {
         val t = target.coerceIn(0, maxPos)
-        cancelAnim()
-        val start = currentPos
         val end = t.toFloat()
-        if (abs(end - start) < 0.001f) {
+        val start = currentPos
+        cancelAnim()
+
+        if (abs(end - start) < 0.002f) {
+            currentPos = end
+            applyPos(end)
             onProgressChanged?.invoke(end)
             onPageSettled?.invoke(t)
             return
         }
+
         val anim = ValueAnimator.ofFloat(start, end)
         val dist = abs(end - start)
-        anim.duration = (260f * dist.coerceIn(0.35f, 1f)).toLong().coerceAtLeast(120L)
-        anim.interpolator = DecelerateInterpolator(1.8f)
+        anim.duration = (240f * dist.coerceIn(0.35f, 1f)).toLong().coerceAtLeast(110L)
+        anim.interpolator = DecelerateInterpolator(1.85f)
         anim.addUpdateListener {
             currentPos = it.animatedValue as Float
             applyPos(currentPos)
@@ -1473,7 +1549,7 @@ class SwipePagerHost(context: Context) : FrameLayout(context) {
             override fun onAnimationStart(a: Animator) {}
             override fun onAnimationEnd(a: Animator) {
                 currentPos = end
-                applyPos(currentPos)
+                applyPos(end)
                 onProgressChanged?.invoke(end)
                 onPageSettled?.invoke(t)
             }
@@ -1496,102 +1572,51 @@ class SwipePagerHost(context: Context) : FrameLayout(context) {
 
     private fun applyPos(pos: Float) {
         if (width <= 0) return
+        val w = width.toFloat()
+        val h = height.toFloat()
         for (i in 0 until childCount) {
             val v = getChildAt(i)
-            v.translationX = (i - pos) * width
-            v.visibility = if (abs(i - pos) <= 1.05f) View.VISIBLE else View.INVISIBLE
-        }
-    }
+            val delta = i - pos
+            val dist = abs(delta)
+            v.translationX = delta * w
+            v.pivotX = w / 2f
+            v.pivotY = h / 2f
 
-    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                downX = ev.x
-                downY = ev.y
-                dragging = false
-                startPos = currentPos
-                velocityTracker?.recycle()
-                velocityTracker = VelocityTracker.obtain()
-                velocityTracker?.addMovement(ev)
-                return false
-            }
-            MotionEvent.ACTION_MOVE -> {
-                velocityTracker?.addMovement(ev)
-                val dx = ev.x - downX
-                val dy = ev.y - downY
-                if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.15f) {
-                    dragging = true
-                    cancelAnim()
-                    return true
-                }
-                return false
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                velocityTracker?.recycle()
-                velocityTracker = null
-                return false
+            if (dist <= 1.05f) {
+                v.visibility = View.VISIBLE
+                val f = dist.coerceIn(0f, 1f)
+                v.alpha = 1f - 0.32f * f
+                val sc = 1f - 0.045f * f
+                v.scaleX = sc
+                v.scaleY = sc
+            } else {
+                v.visibility = View.INVISIBLE
             }
         }
-        return false
-    }
-
-    override fun onTouchEvent(ev: MotionEvent): Boolean {
-        velocityTracker?.addMovement(ev)
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                downX = ev.x
-                downY = ev.y
-                startPos = currentPos
-                cancelAnim()
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val dx = ev.x - downX
-                var p = startPos - dx / width.toFloat()
-                if (p < 0f) {
-                    p *= 0.35f
-                } else if (p > maxPos) {
-                    p = maxPos + (p - maxPos) * 0.35f
-                }
-                currentPos = p
-                applyPos(currentPos)
-                onProgressChanged?.invoke(currentPos.coerceIn(0f, maxPos.toFloat()))
-                return true
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                velocityTracker?.computeCurrentVelocity(1000)
-                val vx = velocityTracker?.xVelocity ?: 0f
-                velocityTracker?.recycle()
-                velocityTracker = null
-                val target = if (abs(vx) > 500f) {
-                    if (vx < 0) ceil(currentPos).toInt() else floor(currentPos).toInt()
-                } else {
-                    round(currentPos).toInt()
-                }.coerceIn(0, maxPos)
-                animateToPage(target)
-                return true
-            }
-        }
-        return super.onTouchEvent(ev)
     }
 }
 
-// ============================================================
-// 可跟手滑动的液态玻璃底栏
-// ============================================================
 class LiquidGlassNavBar(context: Context) : View(context) {
 
     var accentColor = Color.parseColor("#38BDF8")
     var onDragProgress: ((Float) -> Unit)? = null
-    var onTabSettled: ((Int) -> Unit)? = null
+    var onRequestSettle: ((Int) -> Unit)? = null
 
     private val d = resources.displayMetrics.density
     private fun fdp(v: Float) = v * d
 
     private var progress = 0f
+    private var isInteracting = false
     private var isDragging = false
     private var downX = 0f
+    private var downY = 0f
+    private var downTab = 0
     private var startProgress = 0f
+    private var dragStretch = 0f
+    private var pressGlow = 0f
+
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var velocityTracker: VelocityTracker? = null
 
     private val titles = arrayOf("监听", "录音", "设置", "外观")
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1599,52 +1624,116 @@ class LiquidGlassNavBar(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
-    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
     private val rect = RectF()
+    private val insetRect = RectF()
     private val capsule = RectF()
+    private val glossRect = RectF()
+    private val clipPath = Path()
+    private val iconPath = Path()
+
+    private var glassAlphaFactor = 1f
 
     init {
         setLayerType(LAYER_TYPE_SOFTWARE, null)
+        isClickable = true
     }
 
-    fun snapTo(idx: Int) {
-        if (!isDragging) {
-            progress = idx.toFloat().coerceIn(0f, 3f)
-            invalidate()
-        }
+    fun setGlassAlpha(pct: Int) {
+        glassAlphaFactor = (pct / 100f).coerceIn(0.35f, 1f)
+        invalidate()
     }
 
     fun setProgressFromPager(p: Float) {
-        if (!isDragging) {
+        if (!isInteracting) {
             progress = p.coerceIn(0f, 3f)
             invalidate()
         }
     }
 
+    fun finishSettle(idx: Int) {
+        isInteracting = false
+        isDragging = false
+        progress = idx.toFloat().coerceIn(0f, 3f)
+        dragStretch = 0f
+        pressGlow = 0f
+        invalidate()
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val innerLeft = fdp(14f)
-        val tabW = (width - innerLeft * 2f) / 4f
+        val rectLeft = fdp(10f)
+        val rectRight = width - fdp(10f)
+        val innerPad = fdp(8f)
+        val innerLeft = rectLeft + innerPad
+        val innerW = (rectRight - rectLeft) - innerPad * 2f
+        val tabW = innerW / 4f
         if (tabW <= 0f) return false
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                isDragging = true
+                isInteracting = true
+                isDragging = false
                 downX = event.x
+                downY = event.y
                 startProgress = progress
+                downTab = ((event.x - innerLeft) / tabW).toInt().coerceIn(0, 3)
+                pressGlow = 1f
+                dragStretch = 0f
+                velocityTracker?.recycle()
+                velocityTracker = VelocityTracker.obtain()
+                velocityTracker?.addMovement(event)
                 parent?.requestDisallowInterceptTouchEvent(true)
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val p = (startProgress + (event.x - downX) / tabW).coerceIn(0f, 3f)
-                progress = p
-                onDragProgress?.invoke(p)
                 invalidate()
                 return true
             }
+            MotionEvent.ACTION_MOVE -> {
+                velocityTracker?.addMovement(event)
+                val dx = event.x - downX
+                val dy = event.y - downY
+                if (!isDragging && abs(dx) > touchSlop && abs(dx) > abs(dy) * 0.75f) {
+                    isDragging = true
+                }
+                if (isDragging) {
+                    var p = startProgress + dx / tabW
+                    if (p < 0f) {
+                        p *= 0.32f
+                    } else if (p > 3f) {
+                        p = 3f + (p - 3f) * 0.32f
+                    }
+                    progress = p
+                    dragStretch = 1f
+                    onDragProgress?.invoke(p.coerceIn(0f, 3f))
+                    invalidate()
+                }
+                return true
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                velocityTracker?.addMovement(event)
+                velocityTracker?.computeCurrentVelocity(1000)
+                val vx = velocityTracker?.xVelocity ?: 0f
+                velocityTracker?.recycle()
+                velocityTracker = null
+
+                val target: Int
+                if (!isDragging) {
+                    target = downTab
+                } else {
+                    target = if (abs(vx) > 420f) {
+                        if (vx < 0f) ceil(progress).toInt() else floor(progress).toInt()
+                    } else {
+                        round(progress).toInt()
+                    }.coerceIn(0, 3)
+                }
+
+                isInteracting = false
                 isDragging = false
-                val target = round(progress).toInt().coerceIn(0, 3)
-                onTabSettled?.invoke(target)
+                dragStretch = 0f
+                pressGlow = 0f
+                onRequestSettle?.invoke(target)
+                invalidate()
                 return true
             }
         }
@@ -1654,162 +1743,224 @@ class LiquidGlassNavBar(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
 
-        rect.set(fdp(8f), fdp(6f), w - fdp(8f), h - fdp(10f))
+        rect.set(fdp(10f), fdp(7f), w - fdp(10f), h - fdp(11f))
         val radius = rect.height() / 2f
 
-        // 外发光阴影
+        val innerPad = fdp(8f)
+        val innerLeft = rect.left + innerPad
+        val innerW = rect.width() - innerPad * 2f
+        val tabW = innerW / 4f
+
+        val glassA = { a: Int -> (a * glassAlphaFactor).toInt().coerceIn(0, 255) }
+
         paint.style = Paint.Style.FILL
         paint.shader = null
-        paint.color = Color.argb(110, 0, 0, 0)
-        paint.setShadowLayer(fdp(16f), 0f, fdp(6f), Color.argb(150, 0, 0, 0))
+        paint.color = Color.argb(glassA(135), 0, 0, 0)
+        paint.setShadowLayer(fdp(18f), 0f, fdp(8f), Color.argb(150, 0, 0, 0))
         canvas.drawRoundRect(rect, radius, radius, paint)
         paint.clearShadowLayer()
 
-        // 玻璃主体
         paint.shader = LinearGradient(
             rect.left, rect.top, rect.right, rect.bottom,
             intArrayOf(
-                Color.argb(175, 255, 255, 255),
-                Color.argb(75, 190, 235, 255),
-                Color.argb(145, 12, 28, 44)
+                Color.argb(glassA(145), 235, 248, 255),
+                Color.argb(glassA(88), 130, 175, 215),
+                Color.argb(glassA(145), 22, 36, 52),
+                Color.argb(glassA(185), 9, 15, 24)
+            ),
+            floatArrayOf(0f, 0.28f, 0.72f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(rect, radius, radius, paint)
+
+        val activeCx = innerLeft + (progress + 0.5f) * tabW
+        val activeCy = rect.centerY()
+        paint.shader = RadialGradient(
+            activeCx, activeCy, tabW * 0.78f,
+            intArrayOf(
+                withAlpha(accentColor, glassA(95)),
+                withAlpha(accentColor, 0)
             ),
             null,
             Shader.TileMode.CLAMP
         )
         canvas.drawRoundRect(rect, radius, radius, paint)
 
-        // 顶部高光折射
+        canvas.save()
+        clipPath.reset()
+        clipPath.addRoundRect(rect, radius, radius, Path.Direction.CW)
+        canvas.clipPath(clipPath)
+
+        glossRect.set(rect.left + fdp(6f), rect.top + fdp(1.5f), rect.right - fdp(6f), rect.top + rect.height() * 0.52f)
         paint.shader = LinearGradient(
-            rect.left, rect.top, rect.left, rect.centerY(),
-            Color.argb(95, 255, 255, 255),
-            Color.TRANSPARENT,
+            glossRect.left, glossRect.top, glossRect.left, glossRect.bottom,
+            intArrayOf(
+                Color.argb(glassA(115), 255, 255, 255),
+                Color.argb(glassA(35), 255, 255, 255),
+                Color.TRANSPARENT
+            ),
+            floatArrayOf(0f, 0.55f, 1f),
             Shader.TileMode.CLAMP
         )
-        canvas.drawRoundRect(rect, radius, radius, paint)
+        canvas.drawRoundRect(glossRect, glossRect.height() / 2f, glossRect.height() / 2f, paint)
 
-        // 外边框
+        val bottomGlow = RectF(rect.left + fdp(10f), rect.bottom - rect.height() * 0.35f, rect.right - fdp(10f), rect.bottom)
+        paint.shader = LinearGradient(
+            bottomGlow.left, bottomGlow.top, bottomGlow.left, bottomGlow.bottom,
+            intArrayOf(Color.TRANSPARENT, Color.argb(glassA(45), 180, 220, 255)),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(bottomGlow, bottomGlow.height() / 2f, bottomGlow.height() / 2f, paint)
+        canvas.restore()
+
         paint.shader = LinearGradient(
             rect.left, rect.top, rect.right, rect.bottom,
             intArrayOf(
-                Color.argb(220, 255, 255, 255),
-                Color.argb(120, accentColor),
-                Color.argb(160, 255, 255, 255)
+                Color.argb(235, 255, 255, 255),
+                Color.argb(115, 195, 228, 255),
+                Color.argb(170, 255, 255, 255)
             ),
-            null,
+            floatArrayOf(0f, 0.5f, 1f),
             Shader.TileMode.CLAMP
         )
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = fdp(1.4f)
         canvas.drawRoundRect(rect, radius, radius, paint)
 
-        // 液态选中胶囊
-        val innerLeft = rect.left + fdp(6f)
-        val innerW = rect.width() - fdp(12f)
-        val tabW = innerW / 4f
-        val cx = innerLeft + (progress + 0.5f) * tabW
-        val cw = tabW - fdp(4f)
-        capsule.set(cx - cw / 2f, rect.top + fdp(6f), cx + cw / 2f, rect.bottom - fdp(6f))
-        val cRad = capsule.height() / 2f
+        insetRect.set(rect.left + fdp(1.5f), rect.top + fdp(1.5f), rect.right - fdp(1.5f), rect.bottom - fdp(1.5f))
+        paint.shader = null
+        paint.color = Color.argb(glassA(70), 255, 255, 255)
+        paint.strokeWidth = fdp(0.9f)
+        canvas.drawRoundRect(insetRect, radius - fdp(1.5f), radius - fdp(1.5f), paint)
+
+        val frac = progress - floor(progress)
+        val between = sin(frac * Math.PI).toFloat().coerceIn(0f, 1f)
+        val stretchFactor = 1f + 0.10f * between + 0.06f * dragStretch
+        val pressFactor = 1f - 0.03f * pressGlow
+        val baseW = tabW - fdp(7f)
+        val indW = (baseW * stretchFactor * pressFactor).coerceAtMost(tabW + fdp(8f))
+        val indH = (rect.height() - fdp(11f)) * (1f + 0.025f * between)
+        val cx = activeCx.coerceIn(innerLeft + tabW * 0.38f, rect.right - innerPad - tabW * 0.38f)
+        val cy = rect.centerY()
+
+        capsule.set(cx - indW / 2f, cy - indH / 2f, cx + indW / 2f, cy + indH / 2f)
+        val cRad = indH / 2f
 
         paint.style = Paint.Style.FILL
-        paint.color = accentColor
-        paint.alpha = 150
-        paint.setShadowLayer(fdp(12f), 0f, 0f, accentColor)
+        paint.shader = null
+        paint.color = withAlpha(accentColor, 165)
+        paint.setShadowLayer(fdp(12f), 0f, fdp(2f), withAlpha(accentColor, 155))
         canvas.drawRoundRect(capsule, cRad, cRad, paint)
         paint.clearShadowLayer()
-        paint.alpha = 255
 
         paint.shader = LinearGradient(
-            capsule.left, capsule.top, capsule.right, capsule.bottom,
+            capsule.left, capsule.top, capsule.left, capsule.bottom,
             intArrayOf(
-                Color.argb(160, 255, 255, 255),
-                Color.argb(120, accentColor),
-                Color.argb(90, 10, 25, 40)
+                Color.argb(185, 255, 255, 255),
+                withAlpha(accentColor, 150),
+                withAlpha(accentColor, 105),
+                Color.argb(100, 12, 24, 38)
             ),
-            null,
+            floatArrayOf(0f, 0.28f, 0.72f, 1f),
             Shader.TileMode.CLAMP
         )
         canvas.drawRoundRect(capsule, cRad, cRad, paint)
 
+        val capGloss = RectF(capsule.left + fdp(5f), capsule.top + fdp(2f), capsule.right - fdp(5f), capsule.top + capsule.height() * 0.48f)
+        paint.shader = LinearGradient(
+            capGloss.left, capGloss.top, capGloss.left, capGloss.bottom,
+            intArrayOf(Color.argb(130, 255, 255, 255), Color.TRANSPARENT),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(capGloss, capGloss.height() / 2f, capGloss.height() / 2f, paint)
+
         paint.shader = null
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = fdp(1.2f)
-        paint.color = Color.argb(210, 255, 255, 255)
+        paint.strokeWidth = fdp(1.25f)
+        paint.color = Color.argb(225, 255, 255, 255)
         canvas.drawRoundRect(capsule, cRad, cRad, paint)
 
-        // 图标 + 文字
         for (i in 0..3) {
-            val centerX = innerLeft + (i + 0.5f) * tabW
-            val active = abs(progress - i) < 0.45f
-            val col = if (active) Color.WHITE else Color.argb(190, 220, 232, 245)
+            val tabCx = innerLeft + (i + 0.5f) * tabW
+            val focus = (1f - abs(progress - i)).coerceIn(0f, 1f)
+            val col = blendColor(
+                Color.argb(175, 212, 226, 242),
+                Color.WHITE,
+                focus
+            )
 
-            drawIcon(canvas, i, centerX, rect.top + fdp(20f), col)
+            val iconCy = rect.top + rect.height() * 0.36f - fdp(0.6f) * focus
+            drawIcon(canvas, i, tabCx, iconCy, col, 1f + 0.05f * focus)
 
-            textPaint.textSize = fdp(10.5f)
+            textPaint.textSize = fdp(10.2f)
             textPaint.color = col
-            canvas.drawText(titles[i], centerX, rect.bottom - fdp(10f), textPaint)
+            textPaint.alpha = (175 + (80 * focus).toInt()).coerceIn(0, 255)
+            canvas.drawText(titles[i], tabCx, rect.bottom - fdp(10.5f), textPaint)
         }
     }
 
-    private fun drawIcon(c: Canvas, idx: Int, cx: Float, cy: Float, color: Int) {
+    private fun drawIcon(c: Canvas, idx: Int, cx: Float, cy: Float, color: Int, scale: Float) {
         iconPaint.color = color
-        iconPaint.strokeWidth = fdp(1.8f)
-        iconPaint.strokeCap = Paint.Cap.ROUND
-        iconPaint.strokeJoin = Paint.Join.ROUND
+        iconPaint.style = Paint.Style.STROKE
+        iconPaint.strokeWidth = fdp(1.7f) * scale
 
         when (idx) {
             0 -> {
-                iconPaint.style = Paint.Style.STROKE
-                c.drawRoundRect(cx - fdp(3.2f), cy - fdp(7f), cx + fdp(3.2f), cy + fdp(1f), fdp(4f), fdp(4f), iconPaint)
-                c.drawArc(cx - fdp(6f), cy - fdp(3.5f), cx + fdp(6f), cy + fdp(3.5f), 0f, 180f, false, iconPaint)
-                c.drawLine(cx, cy + fdp(3.5f), cx, cy + fdp(6.5f), iconPaint)
+                val r = fdp(4f) * scale
+                val top = cy - fdp(6.5f) * scale
+                val bottom = cy + fdp(2.2f) * scale
+                c.drawRoundRect(cx - fdp(2.9f) * scale, top, cx + fdp(2.9f) * scale, bottom, r, r, iconPaint)
+                c.drawArc(cx - fdp(5.6f) * scale, cy - fdp(3.0f) * scale, cx + fdp(5.6f) * scale, cy + fdp(3.8f) * scale, 0f, 180f, false, iconPaint)
+                c.drawLine(cx, cy + fdp(3.8f) * scale, cx, cy + fdp(6.2f) * scale, iconPaint)
             }
             1 -> {
                 iconPaint.style = Paint.Style.FILL
-                val hs = floatArrayOf(fdp(6f), fdp(11f), fdp(8f))
+                val hs = floatArrayOf(6.2f, 11.2f, 8.0f)
                 for (k in 0..2) {
-                    val x = cx + (k - 1) * fdp(4.4f)
-                    c.drawRoundRect(x - fdp(1.4f), cy - hs[k] / 2, x + fdp(1.4f), cy + hs[k] / 2, fdp(2f), fdp(2f), iconPaint)
+                    val x = cx + (k - 1) * fdp(4.4f) * scale
+                    val hh = fdp(hs[k]) * scale
+                    c.drawRoundRect(x - fdp(1.3f) * scale, cy - hh / 2f, x + fdp(1.3f) * scale, cy + hh / 2f, fdp(2f), fdp(2f), iconPaint)
                 }
             }
             2 -> {
-                val ys = floatArrayOf(cy - fdp(4.8f), cy, cy + fdp(4.8f))
-                val xs = floatArrayOf(cx - fdp(2.2f), cx + fdp(2.4f), cx - fdp(1.2f))
+                val ys = floatArrayOf(cy - fdp(4.6f) * scale, cy, cy + fdp(4.6f) * scale)
+                val xs = floatArrayOf(cx - fdp(2.0f) * scale, cx + fdp(2.3f) * scale, cx - fdp(1.2f) * scale)
                 for (k in 0..2) {
                     iconPaint.style = Paint.Style.STROKE
-                    c.drawLine(cx - fdp(6.5f), ys[k], cx + fdp(6.5f), ys[k], iconPaint)
+                    c.drawLine(cx - fdp(6.2f) * scale, ys[k], cx + fdp(6.2f) * scale, ys[k], iconPaint)
                     iconPaint.style = Paint.Style.FILL
-                    c.drawCircle(xs[k], ys[k], fdp(2.1f), iconPaint)
+                    c.drawCircle(xs[k], ys[k], fdp(1.9f) * scale, iconPaint)
                 }
             }
             3 -> {
                 iconPaint.style = Paint.Style.FILL
-                val p = Path()
-                val r1 = fdp(7f)
-                val r2 = fdp(2.4f)
+                iconPath.reset()
+                val r1 = fdp(6.8f) * scale
+                val r2 = fdp(2.3f) * scale
                 for (k in 0..7) {
                     val ang = Math.toRadians((k * 45 - 90).toDouble())
-                    val r = if (k % 2 == 0) r1 else r2
-                    val px = cx + (cos(ang) * r).toFloat()
-                    val py = cy + (sin(ang) * r).toFloat()
-                    if (k == 0) p.moveTo(px, py) else p.lineTo(px, py)
+                    val rad = if (k % 2 == 0) r1 else r2
+                    val px = cx + (cos(ang) * rad).toFloat()
+                    val py = cy + (sin(ang) * rad).toFloat()
+                    if (k == 0) iconPath.moveTo(px, py) else iconPath.lineTo(px, py)
                 }
-                p.close()
-                c.drawPath(p, iconPaint)
+                iconPath.close()
+                c.drawPath(iconPath, iconPaint)
             }
         }
     }
 }
 
-// ============================================================
-// 实时发光声波视图
-// ============================================================
 class LiveWaveformView(context: Context) : View(context) {
 
     var accentColor = Color.parseColor("#38BDF8")
     private val d = resources.displayMetrics.density
     private fun fdp(v: Float) = v * d
+
     private val levels = FloatArray(40) { 0.08f }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val barRect = RectF()
@@ -1840,7 +1991,7 @@ class LiveWaveformView(context: Context) : View(context) {
         }
         paint.shader = shader
         paint.color = accentColor
-        paint.setShadowLayer(fdp(8f), 0f, 0f, Color.argb(140, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)))
+        paint.setShadowLayer(fdp(8f), 0f, 0f, withAlpha(accentColor, 140))
 
         val n = levels.size
         val gap = fdp(3f)
@@ -1857,9 +2008,6 @@ class LiveWaveformView(context: Context) : View(context) {
     }
 }
 
-// ============================================================
-// 手势波形进度条
-// ============================================================
 class WaveformScrubView(context: Context) : View(context) {
 
     var accentColor = Color.parseColor("#38BDF8")
@@ -1884,6 +2032,12 @@ class WaveformScrubView(context: Context) : View(context) {
     fun setSeed(s: Int) {
         seed = s
         buildHeights()
+        invalidate()
+    }
+
+    fun setHeights(newHeights: FloatArray) {
+        if (newHeights.size != bars) return
+        heights = newHeights.copyOf()
         invalidate()
     }
 
@@ -1946,7 +2100,7 @@ class WaveformScrubView(context: Context) : View(context) {
             val pos = (i + 0.5f) / bars
             if (pos <= progress) {
                 paint.color = accentColor
-                paint.setShadowLayer(fdp(6f), 0f, 0f, Color.argb(130, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)))
+                paint.setShadowLayer(fdp(6f), 0f, 0f, withAlpha(accentColor, 130))
             } else {
                 paint.color = Color.argb(110, 190, 210, 230)
                 paint.clearShadowLayer()
@@ -1955,7 +2109,6 @@ class WaveformScrubView(context: Context) : View(context) {
         }
         paint.clearShadowLayer()
 
-        // 播放头
         val px = w * progress
         paint.color = Color.WHITE
         paint.setShadowLayer(fdp(8f), 0f, 0f, accentColor)
@@ -1965,9 +2118,6 @@ class WaveformScrubView(context: Context) : View(context) {
     }
 }
 
-// ============================================================
-// 自定义发光玻璃滑块
-// ============================================================
 class GlassSlider(context: Context) : View(context) {
 
     var accentColor = Color.parseColor("#38BDF8")
@@ -2049,21 +2199,19 @@ class GlassSlider(context: Context) : View(context) {
         if (fillRect.width() > 0f) {
             paint.shader = LinearGradient(
                 pad, cy, thumbX, cy,
-                intArrayOf(Color.argb(150, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)), accentColor),
+                intArrayOf(withAlpha(accentColor, 150), accentColor),
                 null,
                 Shader.TileMode.CLAMP
             )
             canvas.drawRoundRect(fillRect, fdp(4f), fdp(4f), paint)
         }
 
-        // 外发光
         paint.shader = null
         paint.color = accentColor
         paint.setShadowLayer(fdp(12f), 0f, 0f, accentColor)
         canvas.drawCircle(thumbX, cy, fdp(9f), paint)
         paint.clearShadowLayer()
 
-        // 玻璃球
         paint.color = Color.WHITE
         canvas.drawCircle(thumbX, cy, fdp(7.5f), paint)
         paint.color = accentColor
