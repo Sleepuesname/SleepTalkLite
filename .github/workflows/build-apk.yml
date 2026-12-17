@@ -27,21 +27,24 @@ jobs:
       - name: Fix Kotlin Compile Errors
         run: |
           python3 - << 'PY'
-          import re
           p = 'app/src/main/java/com/local/sleeptalk/MainActivity.kt'
           s = open(p, encoding='utf-8').read()
-          s = re.sub(
-              r'v\.background\?\.mutate\(\)\?\.alpha\s*=\s*alpha',
-              'val bg = v.background?.mutate(); if (bg != null) { bg.alpha = alpha; v.background = bg }',
-              s
+
+          s = s.replace(
+              'background = Color.TRANSPARENT',
+              'setBackgroundColor(Color.TRANSPARENT)'
           )
-          s = re.sub(
-              r'navBar\.background\?\.mutate\(\)\?\.alpha\s*=\s*alpha',
-              'val navBg = navBar.background?.mutate(); if (navBg != null) { navBg.alpha = alpha; navBar.background = navBg }',
-              s
+          s = s.replace(
+              'v.background?.mutate()?.alpha = alpha',
+              'val bg = v.background?.mutate(); if (bg != null) { bg.alpha = alpha; v.background = bg }'
           )
+          s = s.replace(
+              'navBar.background?.mutate()?.alpha = alpha',
+              'val navBg = navBar.background?.mutate(); if (navBg != null) { navBg.alpha = alpha; navBar.background = navBg }'
+          )
+
           open(p, 'w', encoding='utf-8').write(s)
-          print('Patched glass opacity lines')
+          print('Patched MainActivity.kt')
           PY
 
       - name: Setup Gradle
