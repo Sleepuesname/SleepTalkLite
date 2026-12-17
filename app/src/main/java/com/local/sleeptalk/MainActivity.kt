@@ -2,13 +2,17 @@ package com.local.sleeptalk
 
 import android.Manifest
 import android.app.Activity
+import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
@@ -18,6 +22,10 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : Activity() {
 
@@ -29,9 +37,23 @@ class MainActivity : Activity() {
     private lateinit var silenceLabel: TextView
     private lateinit var startBtn: Button
     private lateinit var stopBtn: Button
+    private lateinit var recordingsContainer: LinearLayout
+
+    private var mediaPlayer: MediaPlayer? = null
+    private var playingButton: Button? = null
+    private var playingKey: String? = null
+    private var lastKnownCount = -1
 
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+
+    private data class AudioItem(
+        val key: String,
+        val uri: Uri?,
+        val path: String?,
+        val name: String,
+        val time: Long
+    )
 
     private val updater = object : Runnable {
         override fun run() {
@@ -40,12 +62,20 @@ class MainActivity : Activity() {
             val count = RecorderService.recordCount
 
             statusText.text = if (running) {
-                "状态：监听中（已保存 $count 段）"
+                "状态：监听中（本次已保存 $count 段）"
             } else {
                 "状态：未监听"
             }
             volumeText.text = "实时音量 RMS：$rms"
-            handler.postDelayed(this, 400)
+
+            if (count != lastKnownCount) {
+                lastKnownCount = count
+                if (count > 0) {
+                    refreshRecordings()
+                }
+            }
+
+            handler.postDelayed(this, 500)
         }
     }
 
@@ -156,9 +186,30 @@ class MainActivity : Activity() {
                 stopService(Intent(this@MainActivity, RecorderService::class.java))
                 RecorderService.isRunning = false
                 Toast.makeText(this@MainActivity, "已停止", Toast.LENGTH_SHORT).show()
+                refreshRecordings()
             }
         }
         root.addView(stopBtn)
+
+        root.addView(makeText("\n录音列表（点播放即可听）", 17, Color.CYAN))
+
+        val refreshBtn = Button(this).apply {
+            text = "刷新录音列表"
+            setOnClickListener {
+                refreshRecordings()
+                Toast.makeText(this@MainActivity, "已刷新", Toast.LENGTH_SHORT).show()
+            }
+        }
+        root.addView(refreshBtn)
+
+        recordingsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        root.addView(recordingsContainer)
 
         val info = makeText(
             "\n录音保存位置：\n内部存储/Music/SleepTalk/（.wav）\n\n熄屏提示：\n请把本应用电池设为「无限制」并在最近任务里加锁。",
@@ -174,6 +225,167 @@ class MainActivity : Activity() {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 102)
             }
         }
+
+        refreshRecordings()
+    }
+
+    private fun refreshRecordings() {
+        recordingsContainer.removeAllViews()
+        val items = mutableListOf<AudioItem>()
+
+        try {
+            val projection = arrayOf(
+                MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.DISPLAY_NAME,
+                MediaStore.Audio.Media.DATE_ADDED
+            )
+            val selection: String
+            val selectionArgs: Array<String>
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                selection = "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+                selectionArgs = arrayOf("%Music/SleepTalk%")
+            } else {
+                selection = "${MediaStore.Audio.Media.DATA} LIKE ?"
+                selectionArgs = arrayOf("%Music/SleepTalk%")
+            }
+
+            contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                "${MediaStore.Audio.Media.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+                val dateIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
+
+                while (cursor.moveToNext() && items.size < 100) {
+                    val id = cursor.getLong(idIdx)
+                    val name = cursor.getString(nameIdx) ?: "sleep_$id.wav"
+                    val dateMs = cursor.getLong(dateIdx) * 1000L
+                    val uri = ContentUris.withAppendedId(
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        id
+                    )
+                    items.add(AudioItem("uri:$id", uri, null, name, dateMs))
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        try {
+            val dir = getExternalFilesDir("Recordings")
+            if (dir != null && dir.exists()) {
+                val files = dir.listFiles { f ->
+                    f.isFile && f.name.endsWith(".wav", ignoreCase = true)
+                }?.sortedByDescending { it.lastModified() } ?: emptyList()
+
+                for (f in files) {
+                    if (items.size >= 100) break
+                    items.add(
+                        AudioItem(
+                            "file:${f.absolutePath}",
+                            null,
+                            f.absolutePath,
+                            f.name,
+                            f.lastModified()
+                        )
+                    )
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        items.sortByDescending { it.time }
+
+        if (items.isEmpty()) {
+            recordingsContainer.addView(
+                makeText("还没有录音。点上方“开始监听”录一段试试。", 14, Color.GRAY)
+            )
+            return
+        }
+
+        val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
+        for (item in items.take(50)) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 16, 0, 16)
+            }
+
+            val info = makeText(
+                "${fmt.format(Date(item.time))}\n${item.name}",
+                14,
+                Color.WHITE
+            )
+            info.layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+            row.addView(info)
+
+            val btn = Button(this).apply {
+                text = "▶ 播放"
+                textSize = 13f
+                setOnClickListener {
+                    togglePlay(item, this)
+                }
+            }
+            row.addView(btn)
+            recordingsContainer.addView(row)
+        }
+    }
+
+    private fun togglePlay(item: AudioItem, btn: Button) {
+        if (playingKey == item.key) {
+            stopPlayback()
+            return
+        }
+
+        stopPlayback()
+
+        try {
+            val player = MediaPlayer()
+            if (item.uri != null) {
+                player.setDataSource(this, item.uri)
+            } else if (item.path != null) {
+                player.setDataSource(item.path)
+            } else {
+                return
+            }
+
+            player.prepare()
+            player.setOnCompletionListener {
+                stopPlayback()
+            }
+            player.start()
+
+            mediaPlayer = player
+            playingKey = item.key
+            playingButton = btn
+            btn.text = "■ 停止"
+            Toast.makeText(this, "正在播放：${item.name}", Toast.LENGTH_SHORT).show()
+        } catch (e: Throwable) {
+            stopPlayback()
+            Toast.makeText(this, "播放失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun stopPlayback() {
+        try {
+            mediaPlayer?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            mediaPlayer?.release()
+        } catch (_: Throwable) {
+        }
+        mediaPlayer = null
+        playingKey = null
+        playingButton?.text = "▶ 播放"
+        playingButton = null
     }
 
     private fun makeText(text: String, sizeSp: Int, color: Int): TextView {
@@ -207,6 +419,7 @@ class MainActivity : Activity() {
     }
 
     private fun startRecorderService() {
+        stopPlayback()
         val intent = Intent(this, RecorderService::class.java)
         startForegroundService(intent)
         Toast.makeText(this, "开始监听，可直接熄屏", Toast.LENGTH_SHORT).show()
@@ -229,12 +442,18 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        refreshRecordings()
         handler.post(updater)
     }
 
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(updater)
+    }
+
+    override fun onDestroy() {
+        stopPlayback()
+        super.onDestroy()
     }
 
     companion object {
