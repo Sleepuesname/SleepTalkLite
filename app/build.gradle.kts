@@ -11,8 +11,8 @@ android {
         applicationId = "com.local.sleeptalk"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.3"
+        versionCode = 8
+        versionName = "1.8"
     }
 
     buildTypes {
