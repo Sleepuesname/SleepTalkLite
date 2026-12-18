@@ -306,7 +306,7 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
                         val savedName = saveWav(target)
                         if (savedName != null) {
                             recordCount++
-                            rememberStats(savedName, sr, target, startThNow)
+                            rememberStats(savedName, sr, target, startThNow, peakRms)
                             updateNotif("监听中 | 已保存 $recordCount 段")
                         }
                     }
@@ -557,13 +557,13 @@ class RecorderService : Service(), SharedPreferences.OnSharedPreferenceChangeLis
         return out
     }
 
-    private fun rememberStats(name: String, sr: Int, file: File, startTh: Int) {
+    private fun rememberStats(name: String, sr: Int, file: File, startTh: Int, peak: Int) {
         try {
             val st = analyzeClip(file, sr, startTh) ?: return
             val durationMs = (file.length() - 44L) * 1000L / (sr * 2L)
-            val tag = classifyClip(durationMs, st.zcr, peakRms, startTh)
+            val tag = classifyClip(durationMs, st.zcr, peak, startTh)
             prefs.edit()
-                .putInt("peak_$name", peakRms)
+                .putInt("peak_$name", peak)
                 .putInt("tag_$name", tag)
                 .apply()
         } catch (_: Throwable) {}
