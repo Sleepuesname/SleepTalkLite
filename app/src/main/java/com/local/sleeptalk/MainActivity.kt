@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -22,6 +23,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -49,6 +51,8 @@ import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -129,6 +133,24 @@ class MainActivity : Activity() {
     private var autoNext = true
     private var isUserSeeking = false
 
+    private lateinit var skipBtn: Button
+    private lateinit var gainBtn: Button
+    private lateinit var zoomBtn: Button
+    private lateinit var timelineView: NightTimelineView
+    private lateinit var nightSummaryText: TextView
+    private lateinit var batchRow: LinearLayout
+    private lateinit var batchInfoText: TextView
+    private lateinit var selectToggleBtn: Button
+
+    private var selectMode = false
+    private val selectedKeys = mutableSetOf<String>()
+    private val pendingDeletePaths = mutableListOf<String>()
+    private val hourBest = arrayOfNulls<AudioItem>(24)
+    private var currentWave: FloatArray? = null
+    private var enhancer: LoudnessEnhancer? = null
+    private var skipSilence = false
+    private var skipSeekGuard = 0L
+
     private var allItems: List<AudioItem> = emptyList()
     private var displayedItems: List<AudioItem> = emptyList()
     private var showFavoritesOnly = false
@@ -180,7 +202,10 @@ class MainActivity : Activity() {
         val timeMs: Long,
         val durationMs: Long,
         val sizeBytes: Long,
-        val isFavorite: Boolean
+        val isFavorite: Boolean,
+        val tag: Int = 0,
+        val peak: Int = 0,
+        val isHighlight: Boolean = false
     )
 
     private val updater = object : Runnable {
@@ -287,6 +312,22 @@ class MainActivity : Activity() {
                     if (dur > 0) {
                         if (!isUserSeeking) {
                             playerScrub.setProgress(pos.toFloat() / dur.toFloat())
+                            val wave = currentWave
+                            if (skipSilence && wave != null && wave.isNotEmpty()) {
+                                val nowMs = SystemClock.elapsedRealtime()
+                                if (nowMs - skipSeekGuard > 450L) {
+                                    val frac = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 0.999f)
+                                    val idx = (frac * wave.size).toInt().coerceIn(0, wave.size - 1)
+                                    if (wave[idx] <= 0.18f) {
+                                        var j = idx + 1
+                                        while (j < wave.size && wave[j] <= 0.22f) j++
+                                        if (j < wave.size && j > idx) {
+                                            skipSeekGuard = nowMs
+                                            p.seekTo((dur.toLong() * j / wave.size).toInt())
+                                        }
+                                    }
+                                }
+                            }
                         }
                         playerTime.text = "${fmtTime(pos.toLong())} / ${fmtTime(dur.toLong())}"
                     }
@@ -428,6 +469,11 @@ class MainActivity : Activity() {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 102)
             }
+            if (checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.READ_MEDIA_AUDIO), 103)
+            }
+        } else if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), 103)
         }
 
         refreshRecordings()
@@ -516,6 +562,12 @@ class MainActivity : Activity() {
         homeSummaryText = makeText("", 13, textSub)
         summaryCard.addView(homeSummaryText)
         root.addView(summaryCard)
+
+        val nightCard = makeGlassCard()
+        nightCard.addView(makeSectionTitle("最近一晚小结"))
+        nightSummaryText = makeText("睡一觉后，这里会告诉你录了几段、总共多久、哪段最响、几点最活跃。", 13, textSub)
+        nightCard.addView(nightSummaryText)
+        root.addView(nightCard)
 
         val tipCard = makeGlassCard()
         tipCard.addView(makeSectionTitle("怎么用"))
@@ -628,7 +680,46 @@ class MainActivity : Activity() {
         }
         row2.addView(autoNextBtn)
         playerCard.addView(row2)
+
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        zoomBtn = makeRowButton("放大波形") {
+            if (playerScrub.zoomLevel() < 1.5f) {
+                playerScrub.zoomBy(1.8f)
+                zoomBtn.text = "缩小波形"
+            } else {
+                playerScrub.zoomBy(0f)
+                zoomBtn.text = "放大波形"
+            }
+        }
+        row3.addView(zoomBtn)
+        gainBtn = makeRowButton("增强 +${prefs.getInt("play_gain_db", 0)}dB") {
+            cycleGain()
+        }
+        row3.addView(gainBtn)
+        skipBtn = makeRowButton(if (prefs.getBoolean("skip_silence", false)) "跳过静音：开" else "跳过静音：关") {
+            skipSilence = !skipSilence
+            prefs.edit().putBoolean("skip_silence", skipSilence).apply()
+            skipBtn.text = if (skipSilence) "跳过静音：开" else "跳过静音：关"
+        }
+        row3.addView(skipBtn)
+        playerCard.addView(row3)
         root.addView(playerCard)
+
+        val timeCard = makeGlassCard()
+        timeCard.addView(makeSectionTitle("整晚时间线（点柱子，播放那个时段最长的一段）"))
+        timelineView = NightTimelineView(this).apply {
+            accentColor = accent
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(124)
+            ).apply { topMargin = dp(6) }
+            onHourTap = { hour -> playHour(hour) }
+        }
+        timeCard.addView(timelineView)
+        root.addView(timeCard)
 
         val listCard = makeGlassCard()
         listCard.addView(makeSectionTitle("录到的梦话"))
@@ -648,6 +739,55 @@ class MainActivity : Activity() {
             Toast.makeText(this@MainActivity, "列表已更新", Toast.LENGTH_SHORT).show()
         })
         listCard.addView(ctrlRow)
+
+        val ctrlRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        selectToggleBtn = makeRowButton("多选") {
+            toggleSelectMode()
+        }
+        ctrlRow2.addView(selectToggleBtn)
+        ctrlRow2.addView(makeRowButton("导出全部 ZIP") {
+            exportZip(allItems, "all")
+        })
+        listCard.addView(ctrlRow2)
+
+        batchInfoText = makeText("", 12, accent)
+        batchInfoText.visibility = View.GONE
+        listCard.addView(batchInfoText)
+
+        batchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(2))
+            visibility = View.GONE
+        }
+        batchRow.addView(makeRowButton("全选") {
+            selectedKeys.addAll(allItems.map { it.key })
+            updateBatchUi()
+            renderList()
+        })
+        batchRow.addView(makeRowButton("收藏所选") {
+            favoriteSelected()
+        })
+        batchRow.addView(makeRowButton("删除所选") {
+            val list = allItems.filter { selectedKeys.contains(it.key) }
+            if (list.isEmpty()) {
+                Toast.makeText(this@MainActivity, "还没选录音", Toast.LENGTH_SHORT).show()
+            } else {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("删除所选")
+                    .setMessage("确定删除选中的 ${list.size} 段录音吗？")
+                    .setPositiveButton("删除") { _, _ -> deleteItems(list) }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        })
+        batchRow.addView(makeRowButton("导出所选 ZIP") {
+            val list = allItems.filter { selectedKeys.contains(it.key) }
+            exportZip(list, "selected")
+        })
+        listCard.addView(batchRow)
 
         recordingsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -727,6 +867,46 @@ class MainActivity : Activity() {
         sensCard.addView(recommendBtn)
         root.addView(sensCard)
 
+        val recCard = makeGlassCard()
+        recCard.addView(makeSectionTitle("录音音质与麦克风"))
+
+        val qLabel = makeText("音质：${qualityWord(prefs.getInt("rec_quality", 0))}", 13, textMain)
+        recCard.addView(qLabel)
+        val qRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        qRow.addView(makeRowButton("高清 16k") {
+            prefs.edit().putInt("rec_quality", 0).apply()
+            qLabel.text = "音质：${qualityWord(0)}"
+        })
+        qRow.addView(makeRowButton("标准 12k") {
+            prefs.edit().putInt("rec_quality", 1).apply()
+            qLabel.text = "音质：${qualityWord(1)}"
+        })
+        qRow.addView(makeRowButton("省空间 8k") {
+            prefs.edit().putInt("rec_quality", 2).apply()
+            qLabel.text = "音质：${qualityWord(2)}"
+        })
+        recCard.addView(qRow)
+
+        recCard.addView(space(6))
+        val srcLabel = makeText("麦克风模式：${sourceWord(prefs.getInt("audio_source", 1))}", 13, textMain)
+        recCard.addView(srcLabel)
+        val srcRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        srcRow.addView(makeRowButton("标准") {
+            prefs.edit().putInt("audio_source", 1).apply()
+            srcLabel.text = "麦克风模式：${sourceWord(1)}"
+        })
+        srcRow.addView(makeRowButton("语音优化") {
+            prefs.edit().putInt("audio_source", 6).apply()
+            srcLabel.text = "麦克风模式：${sourceWord(6)}"
+        })
+        srcRow.addView(makeRowButton("原始未处理") {
+            prefs.edit().putInt("audio_source", 9).apply()
+            srcLabel.text = "麦克风模式：${sourceWord(9)}"
+        })
+        recCard.addView(srcRow)
+        recCard.addView(makeText("换音质或麦克风模式后，重新点一次「开始监听」才会生效。", 12, textSub))
+        root.addView(recCard)
+
         val ruleCard = makeGlassCard()
         ruleCard.addView(makeSectionTitle("什么时候开始听、什么时候收尾"))
 
@@ -769,6 +949,38 @@ class MainActivity : Activity() {
             prefs.edit().putInt("auto_stop_hours", v).apply()
             autoLabel.text = if (v == 0) "听多久都不会自己停" else "听满 $v 小时自动停"
         })
+
+        val preVal = prefs.getInt("pre_roll_sec", 3)
+        val preLabel = makeText("每段开头往前多留 $preVal 秒（梦话开头不容易被切掉）", 13, textMain)
+        ruleCard.addView(preLabel)
+        ruleCard.addView(makeGlassSlider(1f, 10f, preVal.toFloat(), 1f) { v ->
+            prefs.edit().putInt("pre_roll_sec", v).apply()
+            preLabel.text = "每段开头往前多留 $v 秒（梦话开头不容易被切掉）"
+        })
+
+        val postVal = prefs.getInt("post_roll_sec", 1)
+        val postLabel = makeText("说完后再多留 $postVal 秒尾音", 13, textMain)
+        ruleCard.addView(postLabel)
+        ruleCard.addView(makeGlassSlider(0f, 3f, postVal.toFloat(), 1f) { v ->
+            prefs.edit().putInt("post_roll_sec", v).apply()
+            postLabel.text = "说完后再多留 $v 秒尾音"
+        })
+
+        val batVal = prefs.getInt("battery_min_pct", 0)
+        val batLabel = makeText(if (batVal == 0) "电量保护：关闭" else "电量低于 $batVal% 就自动停止监听", 13, textMain)
+        ruleCard.addView(batLabel)
+        ruleCard.addView(makeGlassSlider(0f, 30f, batVal.toFloat(), 1f) { v ->
+            prefs.edit().putInt("battery_min_pct", v).apply()
+            batLabel.text = if (v == 0) "电量保护：关闭" else "电量低于 $v% 就自动停止监听"
+        })
+
+        val stoVal = prefs.getInt("storage_min_mb", 200)
+        val stoLabel = makeText(if (stoVal == 0) "空间保护：关闭" else "剩余空间少于 $stoVal MB 就自动停止监听", 13, textMain)
+        ruleCard.addView(stoLabel)
+        ruleCard.addView(makeGlassSlider(0f, 2000f, stoVal.toFloat(), 100f) { v ->
+            prefs.edit().putInt("storage_min_mb", v).apply()
+            stoLabel.text = if (v == 0) "空间保护：关闭" else "剩余空间少于 $v MB 就自动停止监听"
+        })
         root.addView(ruleCard)
 
         val filterCard = makeGlassCard()
@@ -786,6 +998,18 @@ class MainActivity : Activity() {
             minLabel.text = String.format(Locale.US, "短于 %.1f 秒的声音不保存", v / 10.0)
         })
 
+        val evInit = (prefs.getInt("min_event_ms", 120) / 100).coerceIn(0, 20)
+        val evLabel = makeText(
+            if (evInit == 0) "持续多短的响声都算数" else "持续不到 ${evInit / 10.0} 秒的响声直接忽略（翻身、咳嗽、床板响）",
+            13,
+            textMain
+        )
+        filterCard.addView(evLabel)
+        filterCard.addView(makeGlassSlider(0f, 20f, evInit.toFloat(), 1f) { v ->
+            prefs.edit().putInt("min_event_ms", v * 100).apply()
+            evLabel.text = if (v == 0) "持续多短的响声都算数" else "持续不到 ${v / 10.0} 秒的响声直接忽略（翻身、咳嗽、床板响）"
+        })
+
         filterSwitch = Switch(this).apply {
             text = "自动丢掉太小声、太短的杂音（推荐开）"
             textSize = 13f
@@ -797,7 +1021,64 @@ class MainActivity : Activity() {
         }
         filterCard.addView(space(6))
         filterCard.addView(filterSwitch)
+
+        filterCard.addView(space(4))
+        filterCard.addView(Switch(this).apply {
+            text = "只保留持续说话声（忽略翻身、咳嗽等短促声）"
+            textSize = 13f
+            setTextColor(textMain)
+            isChecked = prefs.getBoolean("voice_only", false)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("voice_only", checked).apply()
+            }
+        })
+        filterCard.addView(Switch(this).apply {
+            text = "自动截掉录音开头和结尾没声音的部分（推荐开）"
+            textSize = 13f
+            setTextColor(textMain)
+            isChecked = prefs.getBoolean("trim_head_tail", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("trim_head_tail", checked).apply()
+            }
+        })
+        filterCard.addView(Switch(this).apply {
+            text = "自动适应房间底噪（环境变吵时阈值跟着提高）"
+            textSize = 13f
+            setTextColor(textMain)
+            isChecked = prefs.getBoolean("adaptive_floor", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("adaptive_floor", checked).apply()
+            }
+        })
         root.addView(filterCard)
+
+        val cleanCard = makeGlassCard()
+        cleanCard.addView(makeSectionTitle("自动清理旧录音"))
+
+        val cdInit = prefs.getInt("clean_days", 0)
+        val cdLabel = makeText(if (cdInit == 0) "保留多久：一直保留" else "保留多久：只留最近 $cdInit 天（更早的自动删）", 13, textMain)
+        cleanCard.addView(cdLabel)
+        cleanCard.addView(makeGlassSlider(0f, 30f, cdInit.toFloat(), 1f) { v ->
+            prefs.edit().putInt("clean_days", v).apply()
+            cdLabel.text = if (v == 0) "保留多久：一直保留" else "保留多久：只留最近 $v 天（更早的自动删）"
+        })
+
+        val cmInit = prefs.getInt("clean_mb", 0)
+        val cmLabel = makeText(if (cmInit == 0) "容量上限：不限制" else "容量上限：${cmInit} MB（超了就删最旧的）", 13, textMain)
+        cleanCard.addView(cmLabel)
+        cleanCard.addView(makeGlassSlider(0f, 2000f, cmInit.toFloat(), 100f) { v ->
+            prefs.edit().putInt("clean_mb", v).apply()
+            cmLabel.text = if (v == 0) "容量上限：不限制" else "容量上限：${v} MB（超了就删最旧的）"
+        })
+
+        val cleanNowBtn = makeSmallButton("现在清理一次") { runAutoClean(true) }
+        cleanNowBtn.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(44)
+        ).apply { topMargin = dp(6) }
+        cleanCard.addView(cleanNowBtn)
+        cleanCard.addView(makeText("每次打开 App 会自动清理一次；删掉的录音不会进回收站。", 12, textSub))
+        root.addView(cleanCard)
 
         return scroll
     }
@@ -911,6 +1192,10 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_DELETE_MEDIA) {
+            finishDeleteConsent()
+            return
+        }
         if (requestCode == REQ_PICK_BG && resultCode == RESULT_OK) {
             val uri = data?.data
             if (uri != null) {
@@ -1051,7 +1336,12 @@ class MainActivity : Activity() {
                     if (dur <= 0 && size > 44) dur = ((size - 44) / 32.0).toLong()
                     val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
                     val key = "uri:$id"
-                    items.add(AudioItem(key, uri, null, name, dateMs, dur, size, favorites.contains(key)))
+                    items.add(
+                        AudioItem(
+                            key, uri, null, name, dateMs, dur, size, favorites.contains(key),
+                            prefs.getInt("tag_$name", 0), prefs.getInt("peak_$name", 0)
+                        )
+                    )
                 }
             }
         } catch (_: Throwable) {}
@@ -1067,13 +1357,26 @@ class MainActivity : Activity() {
                     val key = "file:${f.absolutePath}"
                     val size = f.length()
                     val dur = if (size > 44) ((size - 44) / 32.0).toLong() else 0L
-                    items.add(AudioItem(key, null, f.absolutePath, f.name, f.lastModified(), dur, size, favorites.contains(key)))
+                    items.add(
+                        AudioItem(
+                            key, null, f.absolutePath, f.name, f.lastModified(), dur, size, favorites.contains(key),
+                            prefs.getInt("tag_${f.name}", 0), prefs.getInt("peak_${f.name}", 0)
+                        )
+                    )
                 }
             }
         } catch (_: Throwable) {}
 
-        items.sortByDescending { it.timeMs }
-        allItems = items
+        // 高光片段：峰值最大的前 3 段，默认置顶
+        val ranked = items.sortedByDescending { it.peak.toLong() * 100000L + it.durationMs }
+        val topKeys = ranked.take(3).map { it.key }.toSet()
+        val marked = items.map { it.copy(isHighlight = it.peak > 0 && topKeys.contains(it.key)) }
+        val highlightTop = prefs.getBoolean("highlight_top", true)
+        allItems = if (highlightTop) {
+            marked.sortedWith(compareByDescending<AudioItem> { it.isHighlight }.thenByDescending { it.timeMs })
+        } else {
+            marked.sortedByDescending { it.timeMs }
+        }
         renderList()
     }
 
@@ -1081,12 +1384,19 @@ class MainActivity : Activity() {
         displayedItems = if (showFavoritesOnly) allItems.filter { it.isFavorite } else allItems
         val totalDur = allItems.sumOf { it.durationMs }
         listStatsText.text = "共 ${allItems.size} 段 · 总时长 ${fmtTime(totalDur)} · 当前显示 ${displayedItems.size} 段"
+        updateBatchUi()
+        updateTimeline()
+        updateNightSummary()
 
         recordingsContainer.removeAllViews()
         if (displayedItems.isEmpty()) {
             recordingsContainer.addView(
                 makeText(
-                    if (showFavoritesOnly) "还没有收藏的录音，点某条下面的「☆ 收藏」就能收藏。" else "还没有录音。到「监听」页点「开始监听」，睡一觉就有了。",
+                    if (showFavoritesOnly) {
+                        "还没有收藏的录音，点某条下面的「☆ 收藏」就能收藏。"
+                    } else {
+                        "还没有录音。到「监听」页点「开始监听」，睡一觉就有了。"
+                    },
                     13,
                     textSub
                 )
@@ -1095,14 +1405,19 @@ class MainActivity : Activity() {
         }
 
         for (item in displayedItems.take(100)) {
+            val selected = selectedKeys.contains(item.key)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 background = GradientDrawable(
                     GradientDrawable.Orientation.TL_BR,
-                    intArrayOf(Color.argb(150, 26, 52, 72), Color.argb(130, 12, 30, 44))
+                    if (selected) {
+                        intArrayOf(Color.argb(190, 22, 78, 96), Color.argb(170, 14, 52, 70))
+                    } else {
+                        intArrayOf(Color.argb(150, 26, 52, 72), Color.argb(130, 12, 30, 44))
+                    }
                 ).apply {
                     cornerRadius = dp(16).toFloat()
-                    setStroke(dp(1), cardStroke)
+                    setStroke(dp(1), if (selected) accent else cardStroke)
                 }
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 layoutParams = LinearLayout.LayoutParams(
@@ -1115,16 +1430,20 @@ class MainActivity : Activity() {
             }
 
             val isCurrent = currentItem?.key == item.key
-            val tag = when {
+            val playTag = when {
                 isCurrent && isPlaying -> "▶ 播放中"
                 isCurrent -> "⏸ 已暂停"
                 item.isFavorite -> "★ 已收藏"
                 else -> ""
             }
+            val tagWord = tagName(item.tag)
+            val extra = StringBuilder()
+            if (tagWord.isNotEmpty()) extra.append(" · ").append(tagWord)
+            if (item.isHighlight) extra.append(" · ✨高光")
 
             card.addView(
                 makeText(
-                    "${fmtDate(item.timeMs)} · ${fmtTime(item.durationMs)} · ${fmtSize(item.sizeBytes)} $tag",
+                    "${fmtDate(item.timeMs)} · ${fmtTime(item.durationMs)} · ${fmtSize(item.sizeBytes)}$extra $playTag",
                     11,
                     if (isCurrent) amber else textSub
                 )
@@ -1135,18 +1454,26 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            row.addView(makeRowButton(if (isCurrent && isPlaying) "⏸ 暂停" else "▶ 播放") {
-                playItem(item)
-            })
-            row.addView(makeRowButton(if (item.isFavorite) "★ 已收藏" else "☆ 收藏") {
-                toggleFavorite(item)
-            })
-            row.addView(makeRowButton("分享") {
-                shareItem(item)
-            })
-            row.addView(makeRowButton("删除") {
-                confirmDelete(item)
-            })
+            if (selectMode) {
+                row.addView(makeRowButton(if (selected) "☑ 已选中（点一下取消）" else "☐ 点一下选中它") {
+                    if (selected) selectedKeys.remove(item.key) else selectedKeys.add(item.key)
+                    updateBatchUi()
+                    renderList()
+                })
+            } else {
+                row.addView(makeRowButton(if (isCurrent && isPlaying) "⏸ 暂停" else "▶ 播放") {
+                    playItem(item)
+                })
+                row.addView(makeRowButton(if (item.isFavorite) "★ 已收藏" else "☆ 收藏") {
+                    toggleFavorite(item)
+                })
+                row.addView(makeRowButton("分享") {
+                    shareItem(item)
+                })
+                row.addView(makeRowButton("删除") {
+                    confirmDelete(item)
+                })
+            }
             card.addView(row)
             recordingsContainer.addView(card)
         }
@@ -1190,6 +1517,7 @@ class MainActivity : Activity() {
             isPlaying = true
             applySpeed(mp)
             mp.start()
+            applyGain()
 
             playerScrub.setSeed(item.name.hashCode())
             playerScrub.setProgress(0f)
@@ -1210,13 +1538,15 @@ class MainActivity : Activity() {
         val uri = item.uri
         val path = item.path
         Thread {
-            val amps = WavReader.readWaveform(this, uri, path, 64)
+            val amps = WavReader.readWaveform(this, uri, path, 256)
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
                 if (currentItem?.key != key) return@runOnUiThread
                 if (amps != null && amps.isNotEmpty()) {
+                    currentWave = amps
                     playerScrub.setWave(amps)
                 } else {
+                    currentWave = null
                     playerScrub.setSeed(item.name.hashCode())
                 }
             }
@@ -1246,6 +1576,7 @@ class MainActivity : Activity() {
             } else {
                 p.start()
                 applySpeed(p)
+                applyGain()
                 isPlaying = true
                 playPauseBtn.text = "⏸ 暂停"
             }
@@ -1272,6 +1603,9 @@ class MainActivity : Activity() {
     private fun stopPlaybackInternal() {
         try { player?.stop() } catch (_: Throwable) {}
         try { player?.release() } catch (_: Throwable) {}
+        try { enhancer?.release() } catch (_: Throwable) {}
+        enhancer = null
+        currentWave = null
         player = null
         currentItem = null
         isPrepared = false
@@ -1279,7 +1613,9 @@ class MainActivity : Activity() {
         if (::playPauseBtn.isInitialized) playPauseBtn.text = "▶ 播放"
         if (::playerTitle.isInitialized) playerTitle.text = "还没选录音，点下面任意一条开始听"
         if (::playerTime.isInitialized) playerTime.text = "00:00 / 00:00"
+        if (::zoomBtn.isInitialized) zoomBtn.text = "放大波形"
         if (::playerScrub.isInitialized) {
+            playerScrub.zoomBy(0f)
             playerScrub.setSeed(42)
             playerScrub.setProgress(0f)
         }
@@ -1297,27 +1633,10 @@ class MainActivity : Activity() {
     private fun confirmDelete(item: AudioItem) {
         AlertDialog.Builder(this)
             .setTitle("删除录音")
-            .setMessage("确定删除 ${item.name} 吗？")
-            .setPositiveButton("删除") { _, _ -> deleteItem(item) }
+            .setMessage("确定删除 ${item.name} 吗？（会同时删除手机里的文件）")
+            .setPositiveButton("删除") { _, _ -> deleteRecordings(listOf(item), true, true) }
             .setNegativeButton("取消", null)
             .show()
-    }
-
-    private fun deleteItem(item: AudioItem) {
-        if (currentItem?.key == item.key) stopPlaybackInternal()
-        try {
-            val uri = item.uri
-            val path = item.path
-            if (uri != null) {
-                contentResolver.delete(uri, null, null)
-            } else if (path != null) {
-                File(path).delete()
-            }
-        } catch (_: Throwable) {}
-        val set = (prefs.getStringSet("favorites", emptySet()) ?: emptySet()).toMutableSet()
-        set.remove(item.key)
-        prefs.edit().putStringSet("favorites", set).apply()
-        refreshRecordings()
     }
 
     private fun shareItem(item: AudioItem) {
@@ -1452,16 +1771,38 @@ class MainActivity : Activity() {
         if (requestCode == 101) {
             if (hasAudioPermission()) startRecorderService()
             else Toast.makeText(this, "必须授予麦克风权限", Toast.LENGTH_LONG).show()
+        } else if (requestCode == 103) {
+            // 拿到音频读取权限后，重新扫描所有旧录音（方便查看和彻底删除）
+            refreshRecordings()
         }
     }
 
     override fun onResume() {
         super.onResume()
+        skipSilence = prefs.getBoolean("skip_silence", false)
         refreshRecordings()
+        runAutoClean(false)
         handler.removeCallbacks(updater)
         handler.removeCallbacks(playerUpdater)
         handler.post(updater)
         handler.post(playerUpdater)
+        if (intent?.getBooleanExtra("play_latest", false) == true) {
+            intent?.removeExtra("play_latest")
+            val first = allItems.firstOrNull()
+            if (first != null) {
+                handler.postDelayed({ if (!isFinishing) playItem(first) }, 350)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("play_latest", false)) {
+            intent.removeExtra("play_latest")
+            val first = allItems.firstOrNull()
+            if (first != null) playItem(first)
+        }
     }
 
     override fun onPause() {
@@ -1665,6 +2006,374 @@ class MainActivity : Activity() {
         }
     }
 
+    // ===== 新增功能辅助 =====
+    private fun qualityWord(q: Int): String = when (q) {
+        1 -> "标准 12kHz（文件小一点）"
+        2 -> "省空间 8kHz（文件最小）"
+        else -> "高清 16kHz（最清楚）"
+    }
+
+    private fun sourceWord(s: Int): String = when (s) {
+        6 -> "语音优化（系统可能压掉轻声）"
+        9 -> "原始未处理（最保真，可能带环境声）"
+        else -> "标准麦克风（默认）"
+    }
+
+    private fun tagName(tag: Int): String = when (tag) {
+        1 -> "疑似梦话"
+        2 -> "疑似鼾声"
+        3 -> "环境噪音"
+        4 -> "翻身杂音"
+        else -> ""
+    }
+
+    private fun cycleGain() {
+        val cur = prefs.getInt("play_gain_db", 0)
+        val next = when (cur) {
+            0 -> 6
+            6 -> 12
+            12 -> 20
+            else -> 0
+        }
+        prefs.edit().putInt("play_gain_db", next).apply()
+        if (::gainBtn.isInitialized) gainBtn.text = "增强 +${next}dB"
+        applyGain()
+        Toast.makeText(
+            this,
+            if (next == 0) "已关闭声音增强" else "播放增强 +${next}dB，小声音会听得更清楚",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun applyGain() {
+        val db = prefs.getInt("play_gain_db", 0)
+        val p = player
+        try {
+            if (p == null || db <= 0) {
+                try { enhancer?.release() } catch (_: Throwable) {}
+                enhancer = null
+                return
+            }
+            val e = enhancer ?: LoudnessEnhancer(p.audioSessionId).also { enhancer = it }
+            e.setTargetGain(db * 100)
+            e.enabled = true
+        } catch (_: Throwable) {}
+    }
+
+    private fun hourOf(ms: Long): Int {
+        return try {
+            SimpleDateFormat("H", Locale.getDefault()).format(Date(ms)).toIntOrNull()?.coerceIn(0, 23) ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    private fun updateTimeline() {
+        val buckets = FloatArray(24)
+        for (i in 0 until 24) hourBest[i] = null
+        for (it in allItems) {
+            if (it.timeMs <= 0) continue
+            val h = hourOf(it.timeMs)
+            buckets[h] += (it.durationMs / 1000f).coerceAtLeast(0.2f)
+            val cur = hourBest[h]
+            if (cur == null || it.durationMs > cur.durationMs) hourBest[h] = it
+        }
+        if (::timelineView.isInitialized) timelineView.setData(buckets)
+    }
+
+    private fun playHour(hour: Int) {
+        val best = hourBest.getOrNull(hour)
+        if (best == null) {
+            Toast.makeText(this, "$hour 点这个时段没有录音", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "播放 $hour 点最长的一段（${fmtTime(best.durationMs)}）", Toast.LENGTH_SHORT).show()
+            playItem(best)
+        }
+    }
+
+    private fun updateNightSummary() {
+        if (!::nightSummaryText.isInitialized) return
+        val now = System.currentTimeMillis()
+        val recent = allItems.filter { it.timeMs > 0 && now - it.timeMs <= 14L * 3600_000L }
+        if (recent.isEmpty()) {
+            nightSummaryText.text = "最近 14 小时还没有录音。睡一觉后这里会显示：录了几段、总共多久、哪段最响、几点最活跃。"
+            return
+        }
+        val totalMs = recent.sumOf { it.durationMs }
+        val loudest = recent.maxByOrNull { it.peak }
+        val loudText = if (loudest != null && loudest.peak > 0) {
+            "最响一段：${fmtTime(loudest.durationMs)}（${fmtDate(loudest.timeMs)}）"
+        } else {
+            "最响一段：暂无数据"
+        }
+        val byHour = recent.groupBy { hourOf(it.timeMs) }
+        val hot = byHour.maxByOrNull { it.value.size }
+        val hotText = if (hot != null) "最活跃时段：${hot.key} 点左右（${hot.value.size} 段）" else ""
+        nightSummaryText.text = "最近 14 小时：共 ${recent.size} 段 · 总时长 ${fmtTime(totalMs)}\n$loudText\n$hotText"
+    }
+
+    private fun toggleSelectMode() {
+        selectMode = !selectMode
+        selectedKeys.clear()
+        if (::selectToggleBtn.isInitialized) selectToggleBtn.text = if (selectMode) "退出多选" else "多选"
+        if (::batchRow.isInitialized) batchRow.visibility = if (selectMode) View.VISIBLE else View.GONE
+        if (::batchInfoText.isInitialized) batchInfoText.visibility = if (selectMode) View.VISIBLE else View.GONE
+        updateBatchUi()
+        renderList()
+    }
+
+    private fun updateBatchUi() {
+        if (::batchInfoText.isInitialized && selectMode) {
+            batchInfoText.text = "已选 ${selectedKeys.size} 段（在上面的列表里点某一条即可选中）"
+        }
+    }
+
+    private fun favoriteSelected() {
+        val keys = selectedKeys.toSet()
+        if (keys.isEmpty()) {
+            Toast.makeText(this, "还没选录音", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val set = (prefs.getStringSet("favorites", emptySet()) ?: emptySet()).toMutableSet()
+        set.addAll(keys)
+        prefs.edit().putStringSet("favorites", set).apply()
+        allItems = allItems.map { if (keys.contains(it.key)) it.copy(isFavorite = true) else it }
+        Toast.makeText(this, "已收藏 ${keys.size} 段", Toast.LENGTH_SHORT).show()
+        updateBatchUi()
+        renderList()
+    }
+
+    private fun deleteItems(list: List<AudioItem>) {
+        if (list.isEmpty()) {
+            Toast.makeText(this, "还没选录音", Toast.LENGTH_SHORT).show()
+            return
+        }
+        deleteRecordings(list, true, true)
+    }
+
+    /** 取 MediaStore 录音对应的真实文件路径，用于二次确认文件是否真的删掉了 */
+    @Suppress("DEPRECATION")
+    private fun resolveFilePath(item: AudioItem): String? {
+        val p = item.path
+        if (!p.isNullOrEmpty()) return p
+        val uri = item.uri ?: return null
+        var res: String? = null
+        try {
+            contentResolver.query(uri, arrayOf(MediaStore.Audio.Media.DATA), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(MediaStore.Audio.Media.DATA)
+                    if (idx >= 0) res = c.getString(idx)
+                }
+            }
+        } catch (_: Throwable) {}
+        return res
+    }
+
+    /**
+     * 彻底删除录音：删 MediaStore 记录 + 删物理文件 + 回读确认文件是否还在；
+     * 系统不让直接删（比如重装 App 前的旧文件）时，弹出系统确认框让用户一键同意删除。
+     */
+    private fun deleteRecordings(list: List<AudioItem>, askUser: Boolean, showToast: Boolean) {
+        if (list.isEmpty()) return
+        val needConsent = ArrayList<Uri>()
+        val leftovers = ArrayList<String>()
+        var deleted = 0
+        for (item in list) {
+            if (currentItem?.key == item.key) stopPlaybackInternal()
+            val uri = item.uri
+            val path = resolveFilePath(item)
+            if (uri != null) {
+                var securityBlocked = false
+                try {
+                    contentResolver.delete(uri, null, null)
+                } catch (_: SecurityException) {
+                    securityBlocked = true
+                } catch (_: Throwable) {}
+                if (path != null && path.isNotEmpty()) {
+                    try {
+                        val f = File(path)
+                        if (f.exists()) f.delete()
+                    } catch (_: Throwable) {}
+                }
+                val stillThere: Boolean = if (path != null && path.isNotEmpty()) {
+                    File(path).exists()
+                } else {
+                    rowExists(uri)
+                }
+                if (stillThere || securityBlocked) {
+                    if (!needConsent.contains(uri)) needConsent.add(uri)
+                    if (path != null && path.isNotEmpty()) leftovers.add(path)
+                } else {
+                    deleted++
+                }
+            } else if (item.path != null) {
+                val f = File(item.path)
+                var ok = false
+                try {
+                    ok = !f.exists() || f.delete()
+                } catch (_: Throwable) {}
+                if (ok) deleted++ else leftovers.add(item.path)
+            }
+        }
+
+        // 收藏 / 多选状态同步清理
+        val keys = list.map { it.key }.toSet()
+        val set = (prefs.getStringSet("favorites", emptySet()) ?: emptySet()).toMutableSet()
+        set.removeAll(keys)
+        prefs.edit().putStringSet("favorites", set).apply()
+        selectedKeys.removeAll(keys)
+        updateBatchUi()
+
+        if (askUser && Build.VERSION.SDK_INT >= 30 && needConsent.isNotEmpty()) {
+            try {
+                val pi = MediaStore.createDeleteRequest(contentResolver, needConsent)
+                pendingDeletePaths.clear()
+                pendingDeletePaths.addAll(leftovers)
+                startIntentSenderForResult(pi.intentSender, REQ_DELETE_MEDIA, null, 0, 0, 0)
+                return
+            } catch (_: Throwable) {}
+        }
+
+        if (askUser && (needConsent.isNotEmpty() || leftovers.isNotEmpty())) {
+            val left = max(needConsent.size, leftovers.size)
+            AlertDialog.Builder(this)
+                .setTitle("有 $left 段没删掉")
+                .setMessage("系统不允许 App 直接删除这些旧文件。\n请打开「文件管理 → 音乐/Music → SleepTalk」，手动删掉它们即可。")
+                .setPositiveButton("知道了", null)
+                .show()
+        }
+
+        if (showToast && deleted > 0) {
+            Toast.makeText(this, "已删除 $deleted 段（文件一并清掉）", Toast.LENGTH_SHORT).show()
+        }
+        refreshRecordings()
+    }
+
+    private fun rowExists(uri: Uri): Boolean {
+        return try {
+            contentResolver.query(uri, arrayOf(MediaStore.Audio.Media._ID), null, null, null)?.use { c -> c.moveToFirst() } ?: false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun finishDeleteConsent() {
+        // 用户已在系统弹窗里点了允许：再兜底删一遍残留路径并刷新
+        for (p in pendingDeletePaths) {
+            try {
+                val f = File(p)
+                if (f.exists()) f.delete()
+            } catch (_: Throwable) {}
+        }
+        pendingDeletePaths.clear()
+        Toast.makeText(this, "已删除，空间已释放", Toast.LENGTH_SHORT).show()
+        refreshRecordings()
+    }
+
+    private fun exportZip(items: List<AudioItem>, label: String) {
+        if (items.isEmpty()) {
+            Toast.makeText(this, "没有可导出的录音", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "正在打包 ${items.size} 段，稍等一下…", Toast.LENGTH_SHORT).show()
+        val snapshot = items.toList()
+        Thread {
+            var msg = "导出失败"
+            try {
+                val zipName = "SleepTalk_${label}_" + SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date()) + ".zip"
+                val tmp = File(cacheDir, zipName)
+                ZipOutputStream(FileOutputStream(tmp)).use { zos ->
+                    for (it in snapshot) {
+                        var ins: java.io.InputStream? = null
+                        try {
+                            val uri = it.uri
+                            val path = it.path
+                            ins = if (uri != null) contentResolver.openInputStream(uri) else path?.let { File(it).inputStream() }
+                            if (ins != null) {
+                                zos.putNextEntry(ZipEntry(it.name))
+                                ins.copyTo(zos)
+                                zos.closeEntry()
+                            }
+                        } catch (_: Throwable) {
+                        } finally {
+                            try { ins?.close() } catch (_: Throwable) {}
+                        }
+                    }
+                }
+                var saved = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    try {
+                        val values = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, zipName)
+                            put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/SleepTalk")
+                            put(MediaStore.MediaColumns.IS_PENDING, 1)
+                        }
+                        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        if (uri != null) {
+                            contentResolver.openOutputStream(uri)?.use { out ->
+                                FileInputStream(tmp).use { input -> input.copyTo(out) }
+                            }
+                            values.clear()
+                            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                            contentResolver.update(uri, values, null, null)
+                            saved = true
+                            msg = "已导出：下载/SleepTalk/$zipName"
+                        }
+                    } catch (_: Throwable) {}
+                }
+                if (!saved) {
+                    val dir = getExternalFilesDir("Export") ?: filesDir
+                    if (!dir.exists()) dir.mkdirs()
+                    val dest = File(dir, zipName)
+                    FileInputStream(tmp).use { input -> FileOutputStream(dest).use { out -> input.copyTo(out) } }
+                    msg = "已导出到：${dest.absolutePath}"
+                }
+                try { tmp.delete() } catch (_: Throwable) {}
+            } catch (e: Throwable) {
+                msg = "导出失败：${e.message}"
+            }
+            runOnUiThread {
+                if (!isFinishing) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
+    private fun runAutoClean(manual: Boolean = false) {
+        val days = prefs.getInt("clean_days", 0)
+        val maxMb = prefs.getInt("clean_mb", 0)
+        if (days <= 0 && maxMb <= 0) {
+            if (manual) Toast.makeText(this, "先在上面设置「保留多久」或「容量上限」，才能清理", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val now = System.currentTimeMillis()
+        val toDelete = mutableListOf<AudioItem>()
+        val remaining = allItems.toMutableList()
+        if (days > 0) {
+            val cutoff = now - days * 86400_000L
+            val expired = remaining.filter { it.timeMs in 1 until cutoff }
+            toDelete.addAll(expired)
+            remaining.removeAll(expired)
+        }
+        if (maxMb > 0) {
+            val limit = maxMb.toLong() * 1024L * 1024L
+            var total = remaining.sumOf { it.sizeBytes }
+            if (total > limit) {
+                for (it in remaining.sortedBy { it.timeMs }) {
+                    if (total <= limit) break
+                    toDelete.add(it)
+                    total -= it.sizeBytes
+                }
+            }
+        }
+        if (toDelete.isEmpty()) {
+            if (manual) Toast.makeText(this, "没有需要清理的旧录音", Toast.LENGTH_SHORT).show()
+            return
+        }
+        deleteRecordings(toDelete, false, false)
+        Toast.makeText(this, "已自动清理 ${toDelete.size} 段旧录音", Toast.LENGTH_SHORT).show()
+    }
+
     private fun fmtTime(ms: Long): String {
         val totalSec = (ms / 1000).coerceAtLeast(0)
         return String.format(Locale.US, "%02d:%02d", totalSec / 60, totalSec % 60)
@@ -1684,6 +2393,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_PICK_BG = 303
+        private const val REQ_DELETE_MEDIA = 404
 
         fun sensitivityToThreshold(sens: Int): Int {
             val s = sens.coerceIn(0, 100)
@@ -1916,123 +2626,6 @@ class LiveWaveformView(context: Context) : View(context) {
     }
 }
 
-// ============================================================
-// 可拖动波形进度条（支持真实 WAV 波形）
-// ============================================================
-class WaveformScrubView(context: Context) : View(context) {
-
-    var accentColor: Int = Color.parseColor("#38BDF8")
-    var onSeekStart: (() -> Unit)? = null
-    var onSeek: ((Float) -> Unit)? = null
-    var onSeekEnd: (() -> Unit)? = null
-
-    private val d = resources.displayMetrics.density
-    private fun fdp(v: Float) = v * d
-    private val bars = 64
-    private var heights = FloatArray(bars)
-    private var progress = 0f
-    private var seed = 42
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val barRect = RectF()
-
-    init {
-        buildHeights()
-    }
-
-    fun setSeed(s: Int) {
-        seed = s
-        buildHeights()
-        invalidate()
-    }
-
-    // 真实波形：把任意长度的峰值数组重采样到 bars 根柱
-    fun setWave(amps: FloatArray) {
-        val n = amps.size
-        if (n <= 0) return
-        val dst = FloatArray(bars)
-        for (i in 0 until bars) {
-            val idx = ((i * n) / bars).coerceIn(0, n - 1)
-            dst[i] = amps[idx].coerceIn(0.14f, 0.96f)
-        }
-        heights = dst
-        invalidate()
-    }
-
-    fun setProgress(p: Float) {
-        val np = p.coerceIn(0f, 1f)
-        if (abs(np - progress) < 0.0002f) return
-        progress = np
-        invalidate()
-    }
-
-    private fun buildHeights() {
-        var r = seed
-        for (i in 0 until bars) {
-            r = (r * 1103515245 + 12345) and 0x7fffffff
-            val rand = (r % 100) / 100f
-            val env = sin(i * 0.18f) * 0.35f + 0.65f
-            heights[i] = (0.16f + 0.64f * env * (0.4f + 0.6f * rand)).coerceIn(0.15f, 0.95f)
-        }
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                parent?.requestDisallowInterceptTouchEvent(true)
-                onSeekStart?.invoke()
-                updateFromX(event.x)
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                updateFromX(event.x)
-                return true
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                onSeekEnd?.invoke()
-                return true
-            }
-        }
-        return super.onTouchEvent(event)
-    }
-
-    private fun updateFromX(x: Float) {
-        val w = width.toFloat()
-        if (w <= 0f) return
-        progress = (x / w).coerceIn(0f, 1f)
-        onSeek?.invoke(progress)
-        invalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
-
-        val gap = fdp(2.2f)
-        val bw = (w - gap * (bars - 1)) / bars
-        val cy = h * 0.50f
-        val radius = bw / 2f
-        val activeIndex = (progress * bars).toInt().coerceIn(0, bars)
-
-        for (i in 0 until bars) {
-            val bh = max(fdp(5f), heights[i] * h * 0.86f)
-            val left = i * (bw + gap)
-            barRect.set(left, cy - bh / 2f, left + bw, cy + bh / 2f)
-            paint.color = if (i < activeIndex) accentColor else Color.argb(105, 190, 210, 230)
-            canvas.drawRoundRect(barRect, radius, radius, paint)
-        }
-
-        val px = (w * progress).coerceIn(fdp(1.2f), w - fdp(1.2f))
-        // 播放头柔光
-        paint.color = withAlpha(accentColor, 70)
-        canvas.drawCircle(px, cy, fdp(13f), paint)
-        paint.color = Color.WHITE
-        canvas.drawRoundRect(px - fdp(1.2f), h * 0.10f, px + fdp(1.2f), h * 0.90f, fdp(2f), fdp(2f), paint)
-        canvas.drawCircle(px, cy, fdp(6.5f), paint)
-        paint.color = accentColor
-        canvas.drawCircle(px, cy, fdp(2.8f), paint)
-    }
-}
 
 // ============================================================
 // 自定义发光玻璃滑块
@@ -2142,5 +2735,180 @@ class GlassSlider(context: Context) : View(context) {
         canvas.drawCircle(thumbX, cy, fdp(7.4f), paint)
         paint.color = accentColor
         canvas.drawCircle(thumbX, cy, fdp(3.2f), paint)
+    }
+}
+
+// ============================================================
+// 可拖动波形进度条（真实 WAV 波形 + 局部放大）
+// ============================================================
+class WaveformScrubView(context: Context) : View(context) {
+
+    var accentColor: Int = Color.parseColor("#38BDF8")
+    var onSeekStart: (() -> Unit)? = null
+    var onSeek: ((Float) -> Unit)? = null
+    var onSeekEnd: (() -> Unit)? = null
+
+    private val d = resources.displayMetrics.density
+    private fun fdp(v: Float) = v * d
+    private val cols = 64
+    private var wave = FloatArray(64)
+    private var progress = 0f
+    private var seed = 42
+    private var zoom = 1f
+    private var windowStart = 0f
+    private var touchDownX = 0f
+    private var panStart = 0f
+    private var moved = false
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val barRect = RectF()
+
+    init {
+        buildHeights()
+    }
+
+    fun setSeed(s: Int) {
+        seed = s
+        buildHeights()
+        invalidate()
+    }
+
+    fun setWave(amps: FloatArray) {
+        if (amps.isEmpty()) return
+        wave = amps.copyOf()
+        invalidate()
+    }
+
+    fun setProgress(p: Float) {
+        val np = p.coerceIn(0f, 1f)
+        if (zoom > 1.01f) {
+            val visible = 1f / zoom
+            if (np < windowStart || np > windowStart + visible) {
+                windowStart = (np - visible * 0.35f).coerceIn(0f, 1f - visible)
+            }
+        }
+        if (abs(np - progress) < 0.0002f) return
+        progress = np
+        invalidate()
+    }
+
+    fun zoomLevel(): Float = zoom
+
+    /** mult <= 0 复位，否则按倍数放大（最多 6 倍） */
+    fun zoomBy(mult: Float) {
+        val old = zoom
+        zoom = if (mult <= 0f) 1f else (old * mult).coerceIn(1f, 6f)
+        if (zoom <= 1.01f) {
+            zoom = 1f
+            windowStart = 0f
+        } else {
+            val center = windowStart + (1f / old) * 0.5f
+            windowStart = (center - 0.5f / zoom).coerceIn(0f, 1f - 1f / zoom)
+        }
+        invalidate()
+    }
+
+    private fun buildHeights() {
+        var r = seed
+        wave = FloatArray(64)
+        for (i in 0 until 64) {
+            r = (r * 1103515245 + 12345) and 0x7fffffff
+            val rand = (r % 100) / 100f
+            val env = sin(i * 0.18f) * 0.35f + 0.65f
+            wave[i] = (0.16f + 0.64f * env * (0.4f + 0.6f * rand)).coerceIn(0.15f, 0.95f)
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                touchDownX = event.x
+                panStart = windowStart
+                moved = false
+                onSeekStart?.invoke()
+                if (zoom <= 1.01f) updateFromX(event.x)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (zoom > 1.01f) {
+                    val dx = event.x - touchDownX
+                    if (abs(dx) > fdp(4f)) moved = true
+                    if (moved) {
+                        val visible = 1f / zoom
+                        val span = width.toFloat().coerceAtLeast(1f)
+                        windowStart = (panStart - dx / span * visible).coerceIn(0f, 1f - visible)
+                        invalidate()
+                    }
+                } else {
+                    updateFromX(event.x)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (zoom > 1.01f && !moved) {
+                    val visible = 1f / zoom
+                    val frac = (windowStart + event.x / width.toFloat().coerceAtLeast(1f) * visible).coerceIn(0f, 1f)
+                    progress = frac
+                    onSeek?.invoke(frac)
+                    invalidate()
+                }
+                onSeekEnd?.invoke()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun updateFromX(x: Float) {
+        val w = width.toFloat()
+        if (w <= 0f) return
+        progress = (x / w).coerceIn(0f, 1f)
+        onSeek?.invoke(progress)
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val gap = fdp(2.2f)
+        val bw = (w - gap * (cols - 1)) / cols
+        val cy = h * 0.50f
+        val radius = bw / 2f
+
+        val visible = 1f / zoom
+        val start = windowStart.coerceIn(0f, 1f - visible)
+        val n = wave.size
+
+        for (i in 0 until cols) {
+            val f0 = start + (i.toFloat() / cols) * visible
+            val f1 = start + ((i + 1f) / cols) * visible
+            val idx0 = (f0 * n).toInt().coerceIn(0, n - 1)
+            val idx1 = (f1 * n).toInt().coerceIn(idx0 + 1, n)
+            var peak = 0f
+            var k = idx0
+            while (k < idx1 && k < n) {
+                if (wave[k] > peak) peak = wave[k]
+                k++
+            }
+            val bh = max(fdp(5f), peak.coerceIn(0.12f, 1f) * h * 0.86f)
+            val left = i * (bw + gap)
+            barRect.set(left, cy - bh / 2f, left + bw, cy + bh / 2f)
+            val mid = start + ((i + 0.5f) / cols) * visible
+            paint.color = if (mid <= progress) accentColor else Color.argb(105, 190, 210, 230)
+            canvas.drawRoundRect(barRect, radius, radius, paint)
+        }
+
+        if (progress >= start && progress <= start + visible) {
+            val px = ((progress - start) / visible * w).coerceIn(fdp(1.2f), w - fdp(1.2f))
+            paint.color = withAlpha(accentColor, 70)
+            canvas.drawCircle(px, cy, fdp(13f), paint)
+            paint.color = Color.WHITE
+            canvas.drawRoundRect(px - fdp(1.2f), h * 0.10f, px + fdp(1.2f), h * 0.90f, fdp(2f), fdp(2f), paint)
+            canvas.drawCircle(px, cy, fdp(6.5f), paint)
+            paint.color = accentColor
+            canvas.drawCircle(px, cy, fdp(2.8f), paint)
+        }
     }
 }
