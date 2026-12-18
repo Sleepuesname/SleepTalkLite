@@ -24,6 +24,18 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
 
+      - name: Unzip uploaded package
+        run: |
+          ZIP_FILE=""
+          if [ -f updata.zip ]; then ZIP_FILE="updata.zip"; fi
+          if [ -f update.zip ]; then ZIP_FILE="update.zip"; fi
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found $ZIP_FILE, extracting..."
+            unzip -o "$ZIP_FILE" -d .
+          else
+            echo "No zip found, skip."
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
